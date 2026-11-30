@@ -146,6 +146,9 @@ jobs:
           etc/uci-defaults/99-root-shell-bash \
           etc/uci-defaults/99-firewall-flow-offload \
           etc/uci-defaults/99-firewall-include-cleanup \
+          etc/uci-defaults/99-firewall-v6-quic-guard \
+          etc/uci-defaults/99-disable-unused-services \
+          etc/firewall.user \
           etc/uci-defaults/99-hold-core-packages \
           etc/uci-defaults/99-luci-lang \
           etc/uci-defaults/99-dnsmasq-tuning \

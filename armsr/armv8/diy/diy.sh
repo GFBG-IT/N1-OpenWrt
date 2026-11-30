@@ -744,10 +744,6 @@ log "LuCI 包版本修正完成"
 # 5/9 调整 LuCI 菜单分类
 # ---------------------------------------------------------------------------
 log "调整 LuCI 菜单分类"
-nlbw_menu="feeds/luci/applications/luci-app-nlbwmon/root/usr/share/luci/menu.d/luci-app-nlbwmon.json"
-if [ -f "$nlbw_menu" ]; then
-    sed -i 's|admin/services/nlbw|admin/network/nlbw|g' "$nlbw_menu"
-fi
 openlist2_menu="package/openlist2/luci-app-openlist2/root/usr/share/luci/menu.d/luci-app-openlist2.json"
 if [ -f "$openlist2_menu" ]; then
     sed -i 's|admin/services/openlist2|admin/nas/openlist2|g' "$openlist2_menu"
@@ -824,6 +820,10 @@ net.ipv4.tcp_max_syn_backlog=8192
 net.netfilter.nf_conntrack_max=262144
 net.netfilter.nf_conntrack_buckets=65536
 net.netfilter.nf_conntrack_tcp_max_retrans=5
+# 单臂旁路由关闭 ICMP 重定向，避免客户端绕过旁路由直连主路由
+net.ipv4.conf.all.send_redirects=0
+net.ipv4.conf.default.send_redirects=0
+net.ipv4.conf.eth0.send_redirects=0
 EOF
 
 cat > files/etc/sysctl.d/99-zram.conf <<'EOF'
@@ -846,17 +846,63 @@ chmod 755 files/etc/uci-defaults/99-zram-size
 
 cat > files/etc/uci-defaults/99-firewall-flow-offload <<'EOF'
 #!/bin/sh
-# 硬件卸载保持关闭
+# 旁路由关闭流卸载与 Fullcone，保留 lan 区域 masquerade 防异步路由
 [ -f /etc/config/firewall ] || exit 0
 if uci -q get firewall.@defaults[0] >/dev/null 2>&1; then
-	uci -q set firewall.@defaults[0].flow_offloading='1'
+	uci -q set firewall.@defaults[0].flow_offloading='0'
 	uci -q set firewall.@defaults[0].flow_offloading_hw='0'
+	uci -q set firewall.@defaults[0].fullcone='0'
+	uci -q set firewall.@defaults[0].fullcone6='0'
+fi
+if uci -q get firewall.@zone[0] >/dev/null 2>&1 && [ "$(uci -q get firewall.@zone[0].name)" = "lan" ]; then
+	uci -q set firewall.@zone[0].masq='1'
+fi
+uci -q commit firewall
+exit 0
+EOF
+
+chmod 755 files/etc/uci-defaults/99-firewall-flow-offload
+
+cat > files/etc/firewall.user <<'EOF'
+#!/bin/sh
+# comment 不得含空格（BusyBox sh 传参会拆词）；insert 先 drop 后 accept
+nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 counter drop comment v6guard-block-global-v6
+nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 ip6 saddr fc00::/7 counter accept comment v6guard-allow-ula
+nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 ip6 saddr fe80::/10 counter accept comment v6guard-allow-linklocal
+# 转发公网 UDP 443 立即回 Port Unreachable，促使客户端毫秒级回落 TCP 443
+nft insert rule inet fw4 forward iifname "eth0" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport 443 counter reject comment quicguard-reject-v4
+nft insert rule inet fw4 forward iifname "eth0" ip6 daddr != { fc00::/7, fe80::/10 } udp dport 443 counter reject comment quicguard-reject-v6
+EOF
+
+chmod 755 files/etc/firewall.user
+
+cat > files/etc/uci-defaults/99-firewall-v6-quic-guard <<'EOF'
+#!/bin/sh
+[ -f /etc/config/firewall ] || exit 0
+if ! uci -q get firewall.v6guard >/dev/null 2>&1; then
+	uci -q set firewall.v6guard=include
+	uci -q set firewall.v6guard.path='/etc/firewall.user'
+	uci -q set firewall.v6guard.type='script'
+	uci -q set firewall.v6guard.fw4_compatible='1'
 	uci -q commit firewall
 fi
 exit 0
 EOF
 
-chmod 755 files/etc/uci-defaults/99-firewall-flow-offload
+chmod 755 files/etc/uci-defaults/99-firewall-v6-quic-guard
+
+cat > files/etc/uci-defaults/99-disable-unused-services <<'EOF'
+#!/bin/sh
+# 未配置 SMB 共享时默认停用 ksmbd/wsdd2，避免空监听全网口
+if [ -f /etc/config/ksmbd ] && ! grep -q '^config share' /etc/config/ksmbd; then
+	for s in ksmbd wsdd2; do
+		[ -x "/etc/init.d/$s" ] && /etc/init.d/"$s" disable >/dev/null 2>&1 || true
+	done
+fi
+exit 0
+EOF
+
+chmod 755 files/etc/uci-defaults/99-disable-unused-services
 
 cat > files/etc/uci-defaults/99-firewall-include-cleanup <<'EOF'
 #!/bin/sh
@@ -887,16 +933,27 @@ chmod 755 files/etc/uci-defaults/99-firewall-include-cleanup
 
 cat > files/etc/uci-defaults/99-dnsmasq-tuning <<'EOF'
 #!/bin/sh
-# dnsmasq 结构参数：监听端口让给 oxidns（:53），本地名称层退居 1745
+# dnsmasq 仅作为本机回环（1745）权威局域网名称/PTR 层，绝不外发上游
 if [ -f /etc/config/dhcp ] && uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1; then
 	uci -q set dhcp.@dnsmasq[0].port='1745'
+	uci -q delete dhcp.@dnsmasq[0].interface
+	uci -q add_list dhcp.@dnsmasq[0].interface='loopback'
+	uci -q set dhcp.@dnsmasq[0].noresolv='1'
+	uci -q set dhcp.@dnsmasq[0].boguspriv='1'
 	uci -q set dhcp.@dnsmasq[0].cachesize='0'
-	uci -q set dhcp.@dnsmasq[0].use_stale_cache='3600'
+	uci -q delete dhcp.@dnsmasq[0].use_stale_cache
 	uci -q set dhcp.@dnsmasq[0].nonegcache='1'
 	uci -q set dhcp.@dnsmasq[0].rebind_protection='0'
 	uci -q set dhcp.@dnsmasq[0].ednspacket_max='1232'
 	uci -q set dhcp.@dnsmasq[0].dns_redirect='0'
 	uci -q commit dhcp
+fi
+
+if [ -f /etc/dnsmasq.conf ]; then
+	grep -qxF 'local=/localdomain/' /etc/dnsmasq.conf || printf '\nlocal=/localdomain/\n' >> /etc/dnsmasq.conf
+	grep -qxF 'local=/home.arpa/' /etc/dnsmasq.conf || printf 'local=/home.arpa/\n' >> /etc/dnsmasq.conf
+	grep -qxF 'local=/in-addr.arpa/' /etc/dnsmasq.conf || printf 'local=/in-addr.arpa/\n' >> /etc/dnsmasq.conf
+	grep -qxF 'local=/ip6.arpa/' /etc/dnsmasq.conf || printf 'local=/ip6.arpa/\n' >> /etc/dnsmasq.conf
 fi
 
 # 旁路由不提供 DHCP 服务，避免与主路由抢租约

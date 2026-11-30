@@ -1,1 +1,1 @@
-0 4 * * * fstrim -a
+30 3 * * 0 fstrim -a

@@ -19,7 +19,7 @@ config interface 'lan'
 config interface 'wan6'
 	option device 'eth0'
 	option proto 'dhcpv6'
-	option reqaddress 'try'
+	option reqaddress 'none'
 	option reqprefix 'no'
 
 config device
