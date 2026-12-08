@@ -856,6 +856,13 @@ if uci -q get firewall.@defaults[0] >/dev/null 2>&1; then
 fi
 if uci -q get firewall.@zone[0] >/dev/null 2>&1 && [ "$(uci -q get firewall.@zone[0].name)" = "lan" ]; then
 	uci -q set firewall.@zone[0].masq='1'
+	if uci -q get network.wan6 >/dev/null 2>&1; then
+		uci -q del_list firewall.@zone[0].network='wan6'
+		uci -q add_list firewall.@zone[0].network='wan6'
+	fi
+fi
+if ! uci -q get network.wan >/dev/null 2>&1 && uci -q get firewall.@zone[1] >/dev/null 2>&1 && [ "$(uci -q get firewall.@zone[1].name)" = "wan" ]; then
+	uci -q delete firewall.@zone[1]
 fi
 uci -q commit firewall
 exit 0
@@ -867,11 +874,19 @@ cat > files/etc/firewall.user <<'EOF'
 #!/bin/sh
 # comment 不得含空格（BusyBox sh 传参会拆词）；insert 先 drop 后 accept
 nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 counter drop comment v6guard-block-global-v6
+nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 udp dport 41641 counter accept comment v6guard-allow-tailscale
 nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 ip6 saddr fc00::/7 counter accept comment v6guard-allow-ula
 nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 ip6 saddr fe80::/10 counter accept comment v6guard-allow-linklocal
+nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 ct state established,related counter accept comment v6guard-allow-estab
 # 转发公网 UDP 443 立即回 Port Unreachable，促使客户端毫秒级回落 TCP 443
 nft insert rule inet fw4 forward iifname "eth0" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport 443 counter reject comment quicguard-reject-v4
 nft insert rule inet fw4 forward iifname "eth0" ip6 daddr != { fc00::/7, fe80::/10 } udp dport 443 counter reject comment quicguard-reject-v6
+# 转发公网 TCP/UDP 853 迫使局域网设备回落系统 DNS（不影响路由器本机 output）
+nft insert rule inet fw4 forward iifname "eth0" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 853 counter reject with tcp reset comment dotguard-tcp-v4
+nft insert rule inet fw4 forward iifname "eth0" ip6 daddr != { fc00::/7, fe80::/10 } tcp dport 853 counter reject with tcp reset comment dotguard-tcp-v6
+nft insert rule inet fw4 forward iifname "eth0" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport 853 counter reject comment dotguard-udp-v4
+nft insert rule inet fw4 forward iifname "eth0" ip6 daddr != { fc00::/7, fe80::/10 } udp dport 853 counter reject comment dotguard-udp-v6
+[ -f /etc/oxidns/rules/httpdns-fw.nft ] && nft -f /etc/oxidns/rules/httpdns-fw.nft
 EOF
 
 chmod 755 files/etc/firewall.user
@@ -884,8 +899,23 @@ if ! uci -q get firewall.v6guard >/dev/null 2>&1; then
 	uci -q set firewall.v6guard.path='/etc/firewall.user'
 	uci -q set firewall.v6guard.type='script'
 	uci -q set firewall.v6guard.fw4_compatible='1'
-	uci -q commit firewall
 fi
+lan_ip="$(uci -q get network.lan.ipaddr)"
+if [ -n "$lan_ip" ] && ! uci -q get firewall.dns_hijack >/dev/null 2>&1; then
+	uci -q set firewall.dns_hijack=redirect
+	uci -q set firewall.dns_hijack.name='Force-LAN-DNS-to-OxiDNS'
+	uci -q set firewall.dns_hijack.src='lan'
+	uci -q set firewall.dns_hijack.dest='lan'
+	uci -q set firewall.dns_hijack.src_dip="!${lan_ip}"
+	uci -q set firewall.dns_hijack.src_dport='53'
+	uci -q set firewall.dns_hijack.proto='tcp udp'
+	uci -q set firewall.dns_hijack.target='DNAT'
+	uci -q set firewall.dns_hijack.dest_ip="${lan_ip}"
+	uci -q set firewall.dns_hijack.dest_port='53'
+	uci -q set firewall.dns_hijack.family='ipv4'
+	uci -q set firewall.dns_hijack.reflection='0'
+fi
+uci -q commit firewall
 exit 0
 EOF
 
@@ -898,6 +928,10 @@ if [ -f /etc/config/ksmbd ] && ! grep -q '^config share' /etc/config/ksmbd; then
 	for s in ksmbd wsdd2; do
 		[ -x "/etc/init.d/$s" ] && /etc/init.d/"$s" disable >/dev/null 2>&1 || true
 	done
+fi
+# 未启用 Tailscale 时禁用守护进程，避免未登录常驻与日志刷屏
+if [ "$(uci -q get tailscale.settings.service_enabled)" != "1" ] && [ -x /etc/init.d/tailscale ]; then
+	/etc/init.d/tailscale disable >/dev/null 2>&1 || true
 fi
 exit 0
 EOF
@@ -938,19 +972,19 @@ if [ -f /etc/config/dhcp ] && uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1; then
 	uci -q set dhcp.@dnsmasq[0].port='1745'
 	uci -q delete dhcp.@dnsmasq[0].interface
 	uci -q add_list dhcp.@dnsmasq[0].interface='loopback'
-	uci -q set dhcp.@dnsmasq[0].noresolv='1'
 	uci -q set dhcp.@dnsmasq[0].boguspriv='1'
 	uci -q set dhcp.@dnsmasq[0].cachesize='0'
 	uci -q delete dhcp.@dnsmasq[0].use_stale_cache
 	uci -q set dhcp.@dnsmasq[0].nonegcache='1'
 	uci -q set dhcp.@dnsmasq[0].rebind_protection='0'
 	uci -q set dhcp.@dnsmasq[0].ednspacket_max='1232'
-	uci -q set dhcp.@dnsmasq[0].dns_redirect='0'
 	uci -q commit dhcp
 fi
 
+# 写进 dnsmasq.conf 防止 passwall2 helper_dnsmasq.lua 重启时清除 UCI noresolv
 if [ -f /etc/dnsmasq.conf ]; then
-	grep -qxF 'local=/localdomain/' /etc/dnsmasq.conf || printf '\nlocal=/localdomain/\n' >> /etc/dnsmasq.conf
+	grep -qxF 'no-resolv' /etc/dnsmasq.conf || printf '\nno-resolv\n' >> /etc/dnsmasq.conf
+	grep -qxF 'local=/localdomain/' /etc/dnsmasq.conf || printf 'local=/localdomain/\n' >> /etc/dnsmasq.conf
 	grep -qxF 'local=/home.arpa/' /etc/dnsmasq.conf || printf 'local=/home.arpa/\n' >> /etc/dnsmasq.conf
 	grep -qxF 'local=/in-addr.arpa/' /etc/dnsmasq.conf || printf 'local=/in-addr.arpa/\n' >> /etc/dnsmasq.conf
 	grep -qxF 'local=/ip6.arpa/' /etc/dnsmasq.conf || printf 'local=/ip6.arpa/\n' >> /etc/dnsmasq.conf
