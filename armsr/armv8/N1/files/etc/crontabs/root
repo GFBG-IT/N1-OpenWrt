@@ -1,1 +1,2 @@
 30 3 * * 0 fstrim -a
+15 */6 * * * /etc/bin/refresh-ll.sh

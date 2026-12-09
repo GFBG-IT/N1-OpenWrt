@@ -148,6 +148,9 @@ jobs:
           etc/uci-defaults/99-firewall-include-cleanup \
           etc/uci-defaults/99-firewall-v6-quic-guard \
           etc/uci-defaults/99-disable-unused-services \
+          etc/modprobe.d/blacklist-brcmfmac.conf \
+          etc/uci-defaults/99-disable-brcmfmac \
+          etc/bin/refresh-ll.sh \
           etc/firewall.user \
           etc/uci-defaults/99-hold-core-packages \
           etc/uci-defaults/99-luci-lang \

@@ -788,7 +788,7 @@ log "LuCI 菜单分类调整完成"
 # 6/9 写入运行时优化文件
 # ---------------------------------------------------------------------------
 log "写入运行时优化文件"
-mkdir -p files/etc/sysctl.d files/etc/uci-defaults files/etc/hotplug.d/net files/etc/apk/keys
+mkdir -p files/etc/sysctl.d files/etc/modprobe.d files/etc/uci-defaults files/etc/hotplug.d/net files/etc/apk/keys
 
 # nikki / passwall apk 源公钥
 curl -fsSL --retry 3 --retry-all-errors "https://nikkinikki.pages.dev/public-key.pem" \
@@ -938,6 +938,27 @@ EOF
 
 chmod 755 files/etc/uci-defaults/99-disable-unused-services
 
+cat > files/etc/modprobe.d/blacklist-brcmfmac.conf <<'EOF'
+blacklist brcmfmac
+blacklist brcmfmac_wcc
+blacklist brcmutil
+install brcmfmac /bin/true
+install brcmfmac_wcc /bin/true
+install brcmutil /bin/true
+EOF
+
+cat > files/etc/uci-defaults/99-disable-brcmfmac <<'EOF'
+#!/bin/sh
+# flippy/ophub 打包期会写入 modules.d/brcmfmac，首启移除避免闲置芯片固件崩溃刷屏
+rm -f /etc/modules.d/brcmfmac /etc/modules.d/brcmutil /etc/modules-boot.d/brcmfmac /etc/modules-boot.d/brcmutil
+for m in brcmfmac_wcc brcmfmac brcmutil; do
+	rmmod "$m" 2>/dev/null || true
+done
+exit 0
+EOF
+
+chmod 755 files/etc/uci-defaults/99-disable-brcmfmac
+
 cat > files/etc/uci-defaults/99-firewall-include-cleanup <<'EOF'
 #!/bin/sh
 # /var、/tmp 运行期路径开机时不存在，保留
@@ -984,6 +1005,7 @@ fi
 # 写进 dnsmasq.conf 防止 passwall2 helper_dnsmasq.lua 重启时清除 UCI noresolv
 if [ -f /etc/dnsmasq.conf ]; then
 	grep -qxF 'no-resolv' /etc/dnsmasq.conf || printf '\nno-resolv\n' >> /etc/dnsmasq.conf
+	grep -qxF 'local=/local/' /etc/dnsmasq.conf || printf 'local=/local/\n' >> /etc/dnsmasq.conf
 	grep -qxF 'local=/localdomain/' /etc/dnsmasq.conf || printf 'local=/localdomain/\n' >> /etc/dnsmasq.conf
 	grep -qxF 'local=/home.arpa/' /etc/dnsmasq.conf || printf 'local=/home.arpa/\n' >> /etc/dnsmasq.conf
 	grep -qxF 'local=/in-addr.arpa/' /etc/dnsmasq.conf || printf 'local=/in-addr.arpa/\n' >> /etc/dnsmasq.conf
