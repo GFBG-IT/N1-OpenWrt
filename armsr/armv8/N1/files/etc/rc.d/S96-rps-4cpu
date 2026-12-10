@@ -15,4 +15,22 @@ for q in /sys/class/net/eth0/queues/rx-*/rps_cpus; do
 	fi
 done
 
+# 内建网卡 eth0 错过 hotplug net add 时机，在启动末期补齐 Ring Buffer 上限
+if command -v ethtool >/dev/null 2>&1 && [ -d /sys/class/net/eth0 ]; then
+	g_out="$(ethtool -g eth0 2>/dev/null || true)"
+	if [ -n "$g_out" ]; then
+		rx_max="$(printf '%s\n' "$g_out" | awk '/Pre-set maximums:/{s=1;next} /Current hardware settings:/{s=0} s && /^RX:/{print $2; exit}')"
+		tx_max="$(printf '%s\n' "$g_out" | awk '/Pre-set maximums:/{s=1;next} /Current hardware settings:/{s=0} s && /^TX:/{print $2; exit}')"
+		rx_cur="$(printf '%s\n' "$g_out" | awk '/Current hardware settings:/{s=1;next} s && /^RX:/{print $2; exit}')"
+		tx_cur="$(printf '%s\n' "$g_out" | awk '/Current hardware settings:/{s=1;next} s && /^TX:/{print $2; exit}')"
+		if [ -n "$rx_max" ] && [ -n "$tx_max" ] && [ "$rx_max" -gt 0 ] 2>/dev/null && [ "$tx_max" -gt 0 ] 2>/dev/null; then
+			if [ "${rx_cur:-0}" -lt "$rx_max" ] 2>/dev/null || [ "${tx_cur:-0}" -lt "$tx_max" ] 2>/dev/null; then
+				if ethtool -G eth0 rx "$rx_max" tx "$tx_max" 2>/dev/null; then
+					logger -t rps-4cpu "eth0 ring buffer RX ${rx_cur:-?}->${rx_max}, TX ${tx_cur:-?}->${tx_max}"
+				fi
+			fi
+		fi
+	fi
+fi
+
 exit 0

@@ -414,13 +414,37 @@ rm -rf package/passwall_packages/chinadns-ng
 # chinadns-ng 非必需
 sed -i '/^[[:space:]]*select PACKAGE_chinadns-ng$/d' package/passwall2/luci-app-passwall2/Makefile
 
-# 固化每日 06:30 geo 更新，oxidns 内部 cron 06:45 跟随
+# 固化每日 06:30 geo 更新，oxidns 内部 cron 06:45 跟随；另固化非隐私旁路由架构默认值
 P2_DEFAULT=package/passwall2/luci-app-passwall2/root/usr/share/passwall2/0_default_config
 if [ -f "$P2_DEFAULT" ] && grep -q '^config global_rules$' "$P2_DEFAULT"; then
     if ! grep -q 'update_week_mode' "$P2_DEFAULT"; then
         sed -i "s|^\(\toption geosite_update '1'\)$|\1\n\toption update_week_mode '7'\n\toption update_time_mode '6:30'|" "$P2_DEFAULT"
     fi
     grep -q "option update_week_mode '7'" "$P2_DEFAULT" || { log "ERROR: passwall2 0_default_config 写入 geo 更新计划失败"; exit 1; }
+
+    if ! grep -q "option dns_redirect" "$P2_DEFAULT"; then
+        sed -i "s|^\(\toption node 'rulenode'\)$|\1\n\toption dns_redirect '0'|" "$P2_DEFAULT"
+    fi
+    sed -i "s|^\toption direct_dns_protocol 'auto'$|\toption direct_dns_protocol 'udp'\n\toption direct_dns '119.29.29.29'|" "$P2_DEFAULT"
+    sed -i "s|^\toption remote_dns_protocol 'tcp'$|\toption remote_dns_protocol 'doh'\n\toption remote_dns_doh 'https://1.1.1.1/dns-query'\n\toption remote_dns_detour 'remote'|" "$P2_DEFAULT"
+    sed -i "/^\toption remote_dns '1\.1\.1\.1'$/d" "$P2_DEFAULT"
+    sed -i "s|^\toption tcp_proxy_way 'redirect'$|\toption tcp_proxy_way 'tproxy'|" "$P2_DEFAULT"
+    if ! grep -q 'udp_no_redir_ports' "$P2_DEFAULT"; then
+        sed -i "s|^\(\toption ipv6_tproxy '0'\)$|\1\n\toption tcp_no_redir_ports '53,23,135,139,445,548,631,693,3389,5900,6881:6889,22000'\n\toption udp_no_redir_ports '53,123,137,138,438,443,500,639,1900,3478,3479,4500,5349,5353,6881:6889,8443,21027,22000,41641'|" "$P2_DEFAULT"
+    fi
+    sed -i "s|^\toption sniffing_override_dest '0'$|\toption sniffing_override_dest '1'|" "$P2_DEFAULT"
+    sed -i "s|^\toption domainStrategy 'IPOnDemand'$|\toption domainStrategy 'AsIs'|" "$P2_DEFAULT"
+    sed -i "s|^\toption write_ipset_direct '1'$|\toption write_ipset_direct '0'|" "$P2_DEFAULT"
+
+    for p2_check in \
+        "option dns_redirect '0'" \
+        "option tcp_proxy_way 'tproxy'" \
+        "option sniffing_override_dest '1'" \
+        "option domainStrategy 'AsIs'" \
+        "option write_ipset_direct '0'" \
+        "option udp_no_redir_ports"; do
+        grep -q "$p2_check" "$P2_DEFAULT" || log "WARN: passwall2 0_default_config 架构项未命中（上游漂移）：${p2_check}"
+    done
 else
     log "ERROR: passwall2 0_default_config 不存在或结构漂移"
     exit 1
@@ -527,6 +551,20 @@ if command -v upx >/dev/null 2>&1; then
 fi
 
 install_pkg clone/amlogic/luci-app-amlogic feeds/luci/applications/luci-app-amlogic
+# 扩展默认升级保留清单，避免全新刷机后下一次升级丢失 OxiDNS / Bandix 配置
+amlogic_bak="feeds/luci/applications/luci-app-amlogic/root/usr/sbin/openwrt-backup"
+if [ -f "$amlogic_bak" ] && grep -q '^\./etc/amlogic_backup_list\.conf \\$' "$amlogic_bak"; then
+    if ! grep -q '^\./etc/oxidns/' "$amlogic_bak"; then
+        sed -i 's|^\(\./etc/amlogic_backup_list\.conf \\\)$|\1\n./etc/oxidns/ \\\n./usr/share/bandix/ \\|' "$amlogic_bak"
+    fi
+    if grep -q '^\./etc/oxidns/ \\$' "$amlogic_bak" && grep -q '^\./usr/share/bandix/ \\$' "$amlogic_bak"; then
+        log "openwrt-backup 默认清单已补齐 oxidns / bandix"
+    else
+        log "WARN: openwrt-backup 默认清单补齐未生效（上游漂移）"
+    fi
+else
+    log "WARN: 未找到 openwrt-backup 或锚点漂移，跳过默认清单补齐"
+fi
 
 # argon 3.0 合一，禁引 argon-config（文件冲突）
 rm -rf feeds/luci/applications/luci-app-argon-config
@@ -788,7 +826,7 @@ log "LuCI 菜单分类调整完成"
 # 6/9 写入运行时优化文件
 # ---------------------------------------------------------------------------
 log "写入运行时优化文件"
-mkdir -p files/etc/sysctl.d files/etc/modprobe.d files/etc/uci-defaults files/etc/hotplug.d/net files/etc/apk/keys
+mkdir -p files/etc/sysctl.d files/etc/modprobe.d files/etc/uci-defaults files/etc/hotplug.d/net files/etc/hotplug.d/iface files/etc/rc.d files/etc/apk/keys
 
 # nikki / passwall apk 源公钥
 curl -fsSL --retry 3 --retry-all-errors "https://nikkinikki.pages.dev/public-key.pem" \
@@ -872,20 +910,40 @@ chmod 755 files/etc/uci-defaults/99-firewall-flow-offload
 
 cat > files/etc/firewall.user <<'EOF'
 #!/bin/sh
-# comment 不得含空格（BusyBox sh 传参会拆词）；insert 先 drop 后 accept
-nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 counter drop comment v6guard-block-global-v6
-nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 udp dport 41641 counter accept comment v6guard-allow-tailscale
-nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 ip6 saddr fc00::/7 counter accept comment v6guard-allow-ula
-nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 ip6 saddr fe80::/10 counter accept comment v6guard-allow-linklocal
-nft insert rule inet fw4 input iifname "eth0" meta nfproto ipv6 ct state established,related counter accept comment v6guard-allow-estab
-# 转发公网 UDP 443 立即回 Port Unreachable，促使客户端毫秒级回落 TCP 443
-nft insert rule inet fw4 forward iifname "eth0" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport 443 counter reject comment quicguard-reject-v4
-nft insert rule inet fw4 forward iifname "eth0" ip6 daddr != { fc00::/7, fe80::/10 } udp dport 443 counter reject comment quicguard-reject-v6
-# 转发公网 TCP/UDP 853 迫使局域网设备回落系统 DNS（不影响路由器本机 output）
-nft insert rule inet fw4 forward iifname "eth0" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 853 counter reject with tcp reset comment dotguard-tcp-v4
-nft insert rule inet fw4 forward iifname "eth0" ip6 daddr != { fc00::/7, fe80::/10 } tcp dport 853 counter reject with tcp reset comment dotguard-tcp-v6
-nft insert rule inet fw4 forward iifname "eth0" ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport 853 counter reject comment dotguard-udp-v4
-nft insert rule inet fw4 forward iifname "eth0" ip6 daddr != { fc00::/7, fe80::/10 } udp dport 853 counter reject comment dotguard-udp-v6
+# 独立表优先级早于 PassWall2(-151)，仅作用于 eth0 转发/入站，不干扰本机 OxiDNS 上游
+nft list table inet n1guard >/dev/null 2>&1 && nft delete table inet n1guard
+
+nft -f - <<'NFT'
+table inet n1guard {
+	chain input_guard {
+		type filter hook input priority filter - 1; policy accept;
+		iifname "eth0" meta l4proto { tcp, udp } th dport 2003 counter drop comment "psw2-block-lan-2003"
+		iifname "eth0" meta nfproto ipv6 ct state established,related counter accept comment "v6guard-allow-estab"
+		iifname "eth0" ip6 saddr fe80::/10 counter accept comment "v6guard-allow-linklocal"
+		iifname "eth0" ip6 saddr fc00::/7 counter accept comment "v6guard-allow-ula"
+		iifname "eth0" meta nfproto ipv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert, packet-too-big } counter accept comment "v6guard-allow-icmpv6"
+		iifname "eth0" meta nfproto ipv6 udp dport 41641 counter accept comment "v6guard-allow-tailscale"
+		iifname "eth0" meta nfproto ipv6 counter drop comment "v6guard-block-global-v6"
+	}
+
+	chain prerouting_guard {
+		type filter hook prerouting priority mangle - 2; policy accept;
+		iifname "eth0" fib daddr type != local ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport { 443, 8443 } counter reject comment "quicguard-reject-v4"
+		iifname "eth0" fib daddr type != local ip6 daddr != { fc00::/7, fe80::/10 } udp dport { 443, 8443 } counter reject comment "quicguard-reject-v6"
+		iifname "eth0" fib daddr type != local ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 853 counter reject with tcp reset comment "dotguard-tcp-v4"
+		iifname "eth0" fib daddr type != local ip6 daddr != { fc00::/7, fe80::/10 } tcp dport 853 counter reject with tcp reset comment "dotguard-tcp-v6"
+		iifname "eth0" fib daddr type != local ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport 853 counter reject comment "dotguard-udp-v4"
+		iifname "eth0" fib daddr type != local ip6 daddr != { fc00::/7, fe80::/10 } udp dport 853 counter reject comment "dotguard-udp-v6"
+	}
+
+	chain dstnat_v6_dns {
+		type nat hook prerouting priority dstnat; policy accept;
+		iifname "eth0" meta nfproto ipv6 fib daddr type != local tcp dport 53 counter redirect to :53 comment "dns-hijack-v6-tcp"
+		iifname "eth0" meta nfproto ipv6 fib daddr type != local udp dport 53 counter redirect to :53 comment "dns-hijack-v6-udp"
+	}
+}
+NFT
+
 [ -f /etc/oxidns/rules/httpdns-fw.nft ] && nft -f /etc/oxidns/rules/httpdns-fw.nft
 EOF
 
@@ -941,23 +999,117 @@ chmod 755 files/etc/uci-defaults/99-disable-unused-services
 cat > files/etc/modprobe.d/blacklist-brcmfmac.conf <<'EOF'
 blacklist brcmfmac
 blacklist brcmfmac_wcc
+blacklist brcmfmac_bca
+blacklist brcmfmac_cyw
 blacklist brcmutil
+blacklist bcmdhd
+blacklist cfg80211
+blacklist mac80211
+blacklist rfkill
+blacklist mt76
+blacklist rt2x00lib
+blacklist rtw88_core
+blacklist rtw88_8822b
+blacklist rtw88_8822c
+blacklist rtw88_8822bs
+blacklist rtw88_8822cs
+blacklist mt7921_common
+blacklist ath10k_core
+blacklist rtl8188eu
+blacklist rtl8188fu
+blacklist 8189fs
+blacklist ssv6051
 install brcmfmac /bin/true
 install brcmfmac_wcc /bin/true
+install brcmfmac_bca /bin/true
+install brcmfmac_cyw /bin/true
 install brcmutil /bin/true
+install bcmdhd /bin/true
+install cfg80211 /bin/true
+install mac80211 /bin/true
+install rfkill /bin/true
+install mt76 /bin/true
+install rt2x00lib /bin/true
+install rtw88_core /bin/true
+install rtw88_8822b /bin/true
+install rtw88_8822c /bin/true
+install rtw88_8822bs /bin/true
+install rtw88_8822cs /bin/true
+install mt7921_common /bin/true
+install ath10k_core /bin/true
+install rtl8188eu /bin/true
+install rtl8188fu /bin/true
+install 8189fs /bin/true
+install ssv6051 /bin/true
 EOF
 
 cat > files/etc/uci-defaults/99-disable-brcmfmac <<'EOF'
 #!/bin/sh
-# flippy/ophub 打包期会写入 modules.d/brcmfmac，首启移除避免闲置芯片固件崩溃刷屏
-rm -f /etc/modules.d/brcmfmac /etc/modules.d/brcmutil /etc/modules-boot.d/brcmfmac /etc/modules-boot.d/brcmutil
-for m in brcmfmac_wcc brcmfmac brcmutil; do
+# 彻底禁用 N1 板载及外置 WiFi 模块自动加载，仅保留有线与 USB 有线网卡
+for m in brcmfmac brcmutil bcmdhd 8189fs rtl8188eu rtl8188fu ssv6051 \
+	ath10k ath10k-pci ath10k_core ath10k_sdio ath10k_usb \
+	mt7601u mt7663u mt76x0u mt76x2e mt76x2u mt7915e mt7921e \
+	rt2500-usb rt2800-usb rt2x00-usb rtw88_8822bs rtw88_8822cs; do
+	rm -f "/etc/modules.d/$m" "/etc/modules-boot.d/$m"
+done
+rm -f /etc/modprobe.d/brcmfmac.conf /etc/config/wireless
+for m in brcmfmac_wcc brcmfmac_bca brcmfmac_cyw brcmfmac brcmutil bcmdhd \
+	mt7921e mt7921_common mt7915e mt792x_lib mt76x2e mt76x2u mt76x2_common mt76x0u mt76x0_common \
+	mt7663u mt7663_usb_sdio_common mt7615_common mt7601u mt7602_lib mt76x02_usb mt76x02_lib \
+	mt76_usb mt76_connac_lib mt76 rt2800usb rt2800lib rt2500usb rt2x00usb rt2x00lib \
+	rtw88_8822bs rtw88_8822cs rtw88_8822b rtw88_8822c rtw88_sdio rtw88_core ath10k_sdio ath10k_usb ath10k_pci \
+	ath10k_core ath rtl8188eu rtl8188fu 8189fs ssv6051 libarc4 mac80211 cfg80211 rfkill; do
 	rmmod "$m" 2>/dev/null || true
 done
 exit 0
 EOF
 
 chmod 755 files/etc/uci-defaults/99-disable-brcmfmac
+
+cat > files/etc/rc.d/S96-disable-wifi <<'EOF'
+#!/bin/sh
+# 双重校验后解绑板载 SDIO WiFi 控制器 d0070000.mmc（绝不触碰 eMMC d0074000.mmc）
+if [ -e /sys/bus/platform/drivers/meson-gx-mmc/d0070000.mmc ] \
+	&& grep -qs '^MMC_TYPE=SDIO$' /sys/devices/platform/soc/d0000000.apb/d0070000.mmc/mmc_host/mmc*/mmc*:*/uevent; then
+	echo d0070000.mmc > /sys/bus/platform/drivers/meson-gx-mmc/unbind 2>/dev/null || true
+	logger -t disable-wifi "Unbound onboard SDIO WiFi controller d0070000.mmc"
+fi
+
+# 多轮尝试卸载可能已加载的 WiFi 内核模块
+for _pass in 1 2 3 4; do
+	for m in brcmfmac_wcc brcmfmac_bca brcmfmac_cyw brcmfmac brcmutil bcmdhd \
+		mt7921e mt7921_common mt7915e mt792x_lib mt76x2e mt76x2u mt76x2_common mt76x0u mt76x0_common \
+		mt7663u mt7663_usb_sdio_common mt7615_common mt7601u mt76x02_usb mt76x02_lib \
+		mt76_usb mt76_connac_lib mt76 rt2800usb rt2800lib rt2500usb rt2x00usb rt2x00lib \
+		rtw88_8822bs rtw88_8822cs rtw88_8822b rtw88_8822c rtw88_sdio rtw88_core ath10k_sdio ath10k_usb ath10k_pci \
+		ath10k_core ath rtl8188eu rtl8188fu 8189fs ssv6051 libarc4 mac80211 cfg80211 rfkill; do
+		rmmod "$m" 2>/dev/null || true
+	done
+done
+exit 0
+EOF
+
+chmod 755 files/etc/rc.d/S96-disable-wifi
+
+cat > files/etc/hotplug.d/iface/95-airconnect-v6 <<'EOF'
+#!/bin/sh
+# 上游 IPv6 前缀变更时重启 airconnect，避免 airupnp 绑定已失效的旧地址
+[ "$INTERFACE" = "wan6" ] || exit 0
+[ "$ACTION" = "ifup" -o "$ACTION" = "ifupdate" ] || exit 0
+[ -x /etc/init.d/airconnect ] || exit 0
+/etc/init.d/airconnect enabled || exit 0
+[ "$(uci -q get airconnect.config.enabled)" = "1" ] || exit 0
+
+if command -v flock >/dev/null 2>&1; then
+	exec 9>/var/lock/airconnect-v6.lock
+	flock -n 9 || exit 0
+fi
+
+/etc/init.d/airconnect restart >/dev/null 2>&1 &
+exit 0
+EOF
+
+chmod 755 files/etc/hotplug.d/iface/95-airconnect-v6
 
 cat > files/etc/uci-defaults/99-firewall-include-cleanup <<'EOF'
 #!/bin/sh
@@ -1189,6 +1341,7 @@ cat > files/etc/hotplug.d/net/01-maximize_nic_rx_tx_buffers <<'EOF'
 #!/bin/sh
 [ "$ACTION" = "add" ] || exit 0
 [ -z "$DEVICENAME" ] && exit 0
+case "$DEVICENAME" in wlan*) exit 0 ;; esac
 
 command -v ethtool >/dev/null 2>&1 || exit 0
 
@@ -1199,11 +1352,17 @@ NIC="$DEVICENAME"
 ETHTOOL_G="$(ethtool -g "$NIC" 2>/dev/null)"
 [ -z "$ETHTOOL_G" ] && exit 0
 
-RX_MAX="$(echo "$ETHTOOL_G" | awk '/RX:/ {print $2; exit}')"
-TX_MAX="$(echo "$ETHTOOL_G" | awk '/TX:/ {print $2; exit}')"
+RX_MAX="$(printf '%s\n' "$ETHTOOL_G" | awk '/Pre-set maximums:/{s=1;next} /Current hardware settings:/{s=0} s && /^RX:/{print $2; exit}')"
+TX_MAX="$(printf '%s\n' "$ETHTOOL_G" | awk '/Pre-set maximums:/{s=1;next} /Current hardware settings:/{s=0} s && /^TX:/{print $2; exit}')"
+RX_CUR="$(printf '%s\n' "$ETHTOOL_G" | awk '/Current hardware settings:/{s=1;next} s && /^RX:/{print $2; exit}')"
+TX_CUR="$(printf '%s\n' "$ETHTOOL_G" | awk '/Current hardware settings:/{s=1;next} s && /^TX:/{print $2; exit}')"
 
-[ -n "$RX_MAX" ] && [ "$RX_MAX" != "0" ] && ethtool -G "$NIC" rx "$RX_MAX" 2>/dev/null
-[ -n "$TX_MAX" ] && [ "$TX_MAX" != "0" ] && ethtool -G "$NIC" tx "$TX_MAX" 2>/dev/null
+if [ -n "$RX_MAX" ] && [ "$RX_MAX" != "0" ] && [ "${RX_CUR:-0}" -lt "$RX_MAX" ] 2>/dev/null; then
+    ethtool -G "$NIC" rx "$RX_MAX" 2>/dev/null
+fi
+if [ -n "$TX_MAX" ] && [ "$TX_MAX" != "0" ] && [ "${TX_CUR:-0}" -lt "$TX_MAX" ] 2>/dev/null; then
+    ethtool -G "$NIC" tx "$TX_MAX" 2>/dev/null
+fi
 
 if ethtool -c "$NIC" 2>/dev/null | grep -q "Adaptive RX:"; then
     ethtool -C "$NIC" adaptive-rx on adaptive-tx on >/dev/null 2>&1
