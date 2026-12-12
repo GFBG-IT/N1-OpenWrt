@@ -855,6 +855,7 @@ net.ipv4.tcp_slow_start_after_idle=0
 net.ipv4.tcp_mtu_probing=1
 net.ipv4.tcp_fastopen=3
 net.ipv4.tcp_max_syn_backlog=8192
+net.ipv4.ip_local_port_range=10240 65535
 net.netfilter.nf_conntrack_max=262144
 net.netfilter.nf_conntrack_buckets=65536
 net.netfilter.nf_conntrack_tcp_max_retrans=5
@@ -990,6 +991,20 @@ fi
 # 未启用 Tailscale 时禁用守护进程，避免未登录常驻与日志刷屏
 if [ "$(uci -q get tailscale.settings.service_enabled)" != "1" ] && [ -x /etc/init.d/tailscale ]; then
 	/etc/init.d/tailscale disable >/dev/null 2>&1 || true
+fi
+# 关闭 Tailscale 冗余日志，避免持续冲刷 128KB syslog 环形缓冲
+if [ -f /etc/config/tailscale ] && uci -q get tailscale.settings >/dev/null 2>&1; then
+	uci -q set tailscale.settings.log_stdout='0'
+	uci -q set tailscale.settings.log_stderr='0'
+	uci -q commit tailscale
+fi
+# OpenList2 仅播放使用：限制并发与日志体积，避免 /tmp 内存盘与 2GB 内存承压
+if [ -f /etc/config/openlist2 ] && uci -q get openlist2.@openlist2[0] >/dev/null 2>&1; then
+	uci -q set openlist2.@openlist2[0].max_concurrency='64'
+	uci -q set openlist2.@openlist2[0].log_max_size='2'
+	uci -q set openlist2.@openlist2[0].log_max_backups='2'
+	uci -q set openlist2.@openlist2[0].log_max_age='7'
+	uci -q commit openlist2
 fi
 exit 0
 EOF
@@ -1164,11 +1179,14 @@ if [ -f /etc/dnsmasq.conf ]; then
 	grep -qxF 'local=/ip6.arpa/' /etc/dnsmasq.conf || printf 'local=/ip6.arpa/\n' >> /etc/dnsmasq.conf
 fi
 
-# 旁路由不提供 DHCP 服务，避免与主路由抢租约
+# 旁路由不提供 DHCP/RA 服务，避免与主路由抢租约或冲突 IPv6 RA
 if [ -f /etc/config/dhcp ] && uci -q get dhcp.lan >/dev/null 2>&1; then
 	uci -q set dhcp.lan.ignore='1'
 	uci -q set dhcp.lan.dynamicdhcp='0'
 	uci -q set dhcp.lan.dhcpv4='disabled'
+	uci -q set dhcp.lan.dhcpv6='disabled'
+	uci -q set dhcp.lan.ra='disabled'
+	uci -q set dhcp.lan.ndp='disabled'
 	uci -q commit dhcp
 fi
 
@@ -1239,6 +1257,25 @@ exit 0
 EOF
 
 chmod 755 files/etc/uci-defaults/99-distfeeds-video
+
+cat > files/etc/uci-defaults/99-amlogic-backup-fix <<'EOF'
+#!/bin/sh
+# 避免 ./etc/nikki/ 整目录备份在跨版本还原时把旧版程序脚本覆盖到新固件
+list="/etc/amlogic_backup_list.conf"
+[ -f "$list" ] || exit 0
+
+if grep -qxF './etc/nikki/' "$list"; then
+	tmp="$(mktemp)"
+	grep -vxF './etc/nikki/' "$list" > "$tmp"
+	for p in ./etc/nikki/profiles/ ./etc/nikki/subscriptions/ ./etc/nikki/mixin.yaml ./etc/nikki/run/providers/ ./etc/nikki/run/cache.db; do
+		grep -qxF "$p" "$tmp" || printf '%s\n' "$p" >> "$tmp"
+	done
+	mv "$tmp" "$list"
+fi
+exit 0
+EOF
+
+chmod 755 files/etc/uci-defaults/99-amlogic-backup-fix
 
 cat > files/etc/uci-defaults/99-mitigations-off <<'EOF'
 #!/bin/sh
@@ -1368,6 +1405,9 @@ if ethtool -c "$NIC" 2>/dev/null | grep -q "Adaptive RX:"; then
     ethtool -C "$NIC" adaptive-rx on adaptive-tx on >/dev/null 2>&1
 fi
 
+# Tailscale/WireGuard UDP GRO 转发优化
+ethtool -K "$NIC" rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
+
 logger -t net-buffer "Maximized ring buffers for $NIC"
 EOF
 
@@ -1380,6 +1420,19 @@ log "运行时优化文件写入成功"
 luci_coll="feeds/luci/collections/luci/Makefile"
 if [ -f "$luci_coll" ]; then
     sed -i '/luci-app-attendedsysupgrade/d' "$luci_coll"
+fi
+oxidns_init="$(find package/luci-app-oxidns -path '*/etc/init.d/oxidns' 2>/dev/null | head -n1 || true)"
+if [ -n "$oxidns_init" ] && [ -f "$oxidns_init" ]; then
+    if ! grep -q 'procd_set_param limits nofile=' "$oxidns_init"; then
+        sed -i '/procd_set_param respawn/a \\tprocd_set_param limits nofile="65535 65535"' "$oxidns_init"
+    fi
+    if grep -q 'procd_set_param limits nofile="65535 65535"' "$oxidns_init"; then
+        log "oxidns nofile 上限已调整为 65535"
+    else
+        log "WARN: oxidns nofile 上限补丁未生效"
+    fi
+else
+    log "WARN: 未找到 oxidns init 脚本，跳过 nofile 调整"
 fi
 log "补丁应用完成"
 
