@@ -10,6 +10,13 @@ on:
   schedule:
     - cron: "0 0 1,16 * *"
 
+permissions:
+  contents: write
+
+concurrency:
+  group: build-armsr-armv8
+  cancel-in-progress: false
+
 env:
   FW_VERSION: ${{ github.event.inputs.fw_version }}
   REPO_URL: https://github.com/immortalwrt/immortalwrt
@@ -30,7 +37,7 @@ jobs:
         sudo env DEBIAN_FRONTEND=noninteractive apt-get -qq install -y \
           ack antlr3 asciidoc autoconf automake autopoint \
           binutils bison build-essential bzip2 \
-          ccache clang cmake cpio curl \
+          clang cmake cpio curl \
           device-tree-compiler ecj fastjar flex gawk gettext \
           gcc-multilib g++-multilib git gnutls-dev \
           gperf haveged help2man intltool \
@@ -95,7 +102,11 @@ jobs:
       run: |
         make defconfig
         grep -E '^CONFIG_(TARGET_OPTIONS|TARGET_OPTIMIZATION)=' .config || true
-        make download -j$(( $(nproc) * 2 ))
+        make download -j$(( $(nproc) * 2 )) || make download -j1 V=s
+        if [ -n "$(find dl -type f -size -1024c 2>/dev/null)" ]; then
+          find dl -type f -size -1024c -exec ls -l {} \; -delete
+          make download -j1 V=s
+        fi
 
     - name: Compile N1 firmware
       working-directory: ./openwrt

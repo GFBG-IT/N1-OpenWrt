@@ -81,7 +81,7 @@ fetch_sha256() {
     else
         tmp="$(mktemp)"
     fi
-    if ! curl -fsSL --retry 3 --retry-all-errors "$url" -o "$tmp"; then
+    if ! curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 --retry-all-errors "$url" -o "$tmp"; then
         rm -f "$tmp"
         return 1
     fi
@@ -110,7 +110,7 @@ update_pkg_version() {
             return 1
         fi
         log "WARN: 无法获取 ${name} 版本，保留仓库自带版本"
-        return 1
+        return 0
     fi
 
     ver="${tag#v}"
@@ -121,11 +121,19 @@ update_pkg_version() {
             return 1
         fi
         log "WARN: ${name} 源码下载失败，保留仓库自带版本"
-        return 1
+        return 0
     fi
 
     sed -i "s|^PKG_VERSION:=.*$|PKG_VERSION:=${ver}|" "$mk"
     sed -i "s|^PKG_HASH:=.*$|PKG_HASH:=${hash}|" "$mk"
+    if ! grep -qxF "PKG_VERSION:=${ver}" "$mk" || ! grep -qxF "PKG_HASH:=${hash}" "$mk"; then
+        if [ "$critical" = 1 ]; then
+            log "ERROR: ${name} Makefile 版本/哈希替换未命中"
+            return 1
+        fi
+        log "WARN: ${name} Makefile 版本/哈希替换未命中"
+        return 0
+    fi
     log "${name} -> ${tag}"
 }
 
@@ -259,7 +267,7 @@ new_func = r'''export function process_list() {
 		if (!s)
 			return null;
 
-		const m = match(s, /^([0-9]+) \(.*\) (.*)$/);
+		const m = match(trim(s), /^([0-9]+) \(.*\) (.*)$/);
 
 		if (!m)
 			return null;
@@ -295,7 +303,7 @@ new_func = r'''export function process_list() {
 		if (!s)
 			continue;
 
-		const m = match(s, /^([0-9]+) \((.*)\) (.*)$/);
+		const m = match(trim(s), /^([0-9]+) \((.*)\) (.*)$/);
 
 		if (!m)
 			continue;
@@ -588,16 +596,22 @@ if command -v upx >/dev/null 2>&1; then
 fi
 
 install_pkg clone/amlogic/luci-app-amlogic feeds/luci/applications/luci-app-amlogic
-# 扩展默认升级保留清单，避免全新刷机后下一次升级丢失 OxiDNS 配置
+# 扩展默认升级保留清单，避免全新刷机后下一次升级丢失 OxiDNS/OpenList2 配置，并防止旧 firewall.user 覆盖新版规则
 amlogic_bak="feeds/luci/applications/luci-app-amlogic/root/usr/sbin/openwrt-backup"
 if [ -f "$amlogic_bak" ] && grep -q '^\./etc/amlogic_backup_list\.conf \\$' "$amlogic_bak"; then
     if ! grep -q '^\./etc/oxidns/' "$amlogic_bak"; then
         sed -i 's|^\(\./etc/amlogic_backup_list\.conf \\\)$|\1\n./etc/oxidns/ \\|' "$amlogic_bak"
     fi
-    if grep -q '^\./etc/oxidns/ \\$' "$amlogic_bak"; then
-        log "openwrt-backup 默认清单已补齐 oxidns"
+    if ! grep -q '^\./etc/openlist2/' "$amlogic_bak"; then
+        sed -i 's|^\(\./etc/amlogic_backup_list\.conf \\\)$|\1\n./etc/openlist2/ \\|' "$amlogic_bak"
+    fi
+    sed -i '/^\.\/etc\/firewall\.user[[:space:]]*\\$/d' "$amlogic_bak"
+    if grep -q '^\./etc/oxidns/ \\$' "$amlogic_bak" \
+        && grep -q '^\./etc/openlist2/ \\$' "$amlogic_bak" \
+        && ! grep -q '^\./etc/firewall\.user' "$amlogic_bak"; then
+        log "openwrt-backup 默认清单已补齐 oxidns/openlist2 并移除 firewall.user"
     else
-        log "WARN: openwrt-backup 默认清单补齐未生效（上游漂移）"
+        log "WARN: openwrt-backup 默认清单调整未完全生效（上游漂移）"
     fi
 else
     log "WARN: 未找到 openwrt-backup 或锚点漂移，跳过默认清单补齐"
@@ -613,6 +627,16 @@ install_pkg clone/vlmcsdluci package/luci-app-vlmcsd
 
 # airconnect
 install_pkg clone/airconnect/airconnect package/airconnect
+airc_cfg="package/airconnect/files/airconnect.config"
+if [ -f "$airc_cfg" ]; then
+    sed -i "s|'br-lan'|'eth0'|g" "$airc_cfg"
+    grep -q "'eth0'" "$airc_cfg" || log "WARN: airconnect.config 默认网口未命中 eth0"
+fi
+airc_init="package/airconnect/files/airconnect.init"
+if [ -f "$airc_init" ]; then
+    sed -i 's|"br-lan"|"eth0"|g' "$airc_init"
+    grep -q '"eth0"' "$airc_init" || log "WARN: airconnect.init 默认网口未命中 eth0"
+fi
 install_pkg clone/airconnect/luci-app-airconnect package/luci-app-airconnect
 
 # ngtcp2 / nghttp3 必须成对替换
@@ -663,6 +687,13 @@ stage3_mihomo() {
     sed -i "s|^PKG_SOURCE_VERSION:=.*$|PKG_SOURCE_VERSION:=${mihomo_tag}|" package/mihomo-meta/Makefile
     sed -i "s|^PKG_BUILD_VERSION:=.*$|PKG_BUILD_VERSION:=${mihomo_tag}|" package/mihomo-meta/Makefile
     sed -i "s|^PKG_MIRROR_HASH:=.*$|PKG_MIRROR_HASH:=skip|" package/mihomo-meta/Makefile
+    if ! grep -qxF "PKG_VERSION:=${mihomo_ver}" package/mihomo-meta/Makefile \
+        || ! grep -qxF "PKG_SOURCE_VERSION:=${mihomo_tag}" package/mihomo-meta/Makefile \
+        || ! grep -qxF "PKG_BUILD_VERSION:=${mihomo_tag}" package/mihomo-meta/Makefile \
+        || ! grep -qxF "PKG_MIRROR_HASH:=skip" package/mihomo-meta/Makefile; then
+        log "ERROR: mihomo Makefile 版本替换未命中"
+        return 1
+    fi
     log "mihomo -> ${mihomo_tag}"
 }
 stage3_bg mihomo stage3_mihomo
@@ -700,7 +731,11 @@ stage3_oxidns() {
     fi
     sed -i "s|^PKG_VERSION:=.*$|PKG_VERSION:=${ox_ver}|" package/oxidns/Makefile
     sed -i "s|^PKG_HASH:=.*$|PKG_HASH:=${ox_hash}|" package/oxidns/Makefile
-    log "oxidns -> ${ox_tag}"
+    if grep -qxF "PKG_VERSION:=${ox_ver}" package/oxidns/Makefile && grep -qxF "PKG_HASH:=${ox_hash}" package/oxidns/Makefile; then
+        log "oxidns -> ${ox_tag}"
+    else
+        log "WARN: oxidns Makefile 版本/哈希替换未命中"
+    fi
 }
 stage3_bg oxidns stage3_oxidns
 
@@ -714,9 +749,16 @@ stage3_geodata() {
         if [ -n "$geoip_hash" ] && [ -n "$geosite_hash" ]; then
             sed -i "s|^GEOIP_VER:=.*$|GEOIP_VER:=${geoip_tag}|" package/passwall_packages/v2ray-geodata/Makefile
             sed -i "s|^GEOSITE_VER:=.*$|GEOSITE_VER:=${geosite_tag}|" package/passwall_packages/v2ray-geodata/Makefile
-            sed -i "/define Download\/geoip/,/endef/ s|^  HASH:=.*$|  HASH:=${geoip_hash}|" package/passwall_packages/v2ray-geodata/Makefile
-            sed -i "/define Download\/geosite/,/endef/ s|^  HASH:=.*$|  HASH:=${geosite_hash}|" package/passwall_packages/v2ray-geodata/Makefile
-            log "v2ray-geodata -> geoip ${geoip_tag} / geosite ${geosite_tag}"
+            sed -i "/define Download\/geoip/,/endef/ s|^[[:space:]]*HASH:=.*$|  HASH:=${geoip_hash}|" package/passwall_packages/v2ray-geodata/Makefile
+            sed -i "/define Download\/geosite/,/endef/ s|^[[:space:]]*HASH:=.*$|  HASH:=${geosite_hash}|" package/passwall_packages/v2ray-geodata/Makefile
+            if grep -qxF "GEOIP_VER:=${geoip_tag}" package/passwall_packages/v2ray-geodata/Makefile \
+                && grep -qxF "GEOSITE_VER:=${geosite_tag}" package/passwall_packages/v2ray-geodata/Makefile \
+                && grep -qxF "  HASH:=${geoip_hash}" package/passwall_packages/v2ray-geodata/Makefile \
+                && grep -qxF "  HASH:=${geosite_hash}" package/passwall_packages/v2ray-geodata/Makefile; then
+                log "v2ray-geodata -> geoip ${geoip_tag} / geosite ${geosite_tag}"
+            else
+                log "WARN: v2ray-geodata Makefile 版本/哈希替换未完全命中"
+            fi
         else
             log "WARN: geo 数据下载失败，保留原版本"
         fi
@@ -729,7 +771,7 @@ stage3_bg geodata stage3_geodata
 # ddnstox
 stage3_ddnstox() {
     local ddnsto_html ddnsto_ver ddnsto_hash
-    ddnsto_html="$(curl -fsSL --retry 3 --retry-all-errors https://fw0.koolcenter.com/binary/ddnsto/op_custom/ 2>/dev/null || true)"
+    ddnsto_html="$(curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-all-errors https://fw0.koolcenter.com/binary/ddnsto/op_custom/ 2>/dev/null || true)"
     ddnsto_ver="$(printf '%s' "$ddnsto_html" \
         | grep -oE 'ddnsto-custom-binary-[0-9.]+\.tar\.gz' \
         | sed 's|^ddnsto-custom-binary-||; s|\.tar\.gz$||' \
@@ -739,7 +781,12 @@ stage3_ddnstox() {
         if [ -n "$ddnsto_hash" ]; then
             sed -i "s|^PKG_VERSION:=.*$|PKG_VERSION:=${ddnsto_ver}|" package/ddnstox/ddnstox/Makefile
             sed -i "s|^PKG_HASH:=.*$|PKG_HASH:=${ddnsto_hash}|" package/ddnstox/ddnstox/Makefile
-            log "ddnstox -> ${ddnsto_ver}"
+            if grep -qxF "PKG_VERSION:=${ddnsto_ver}" package/ddnstox/ddnstox/Makefile \
+                && grep -qxF "PKG_HASH:=${ddnsto_hash}" package/ddnstox/ddnstox/Makefile; then
+                log "ddnstox -> ${ddnsto_ver}"
+            else
+                log "WARN: ddnstox Makefile 版本/哈希替换未命中"
+            fi
         else
             log "WARN: ddnstox ${ddnsto_ver} 下载失败，保留原版本"
         fi
@@ -756,7 +803,12 @@ stage3_tcping() {
     if [ -n "$tcping_commit" ]; then
         sed -i "s|^PKG_SOURCE_VERSION:=.*$|PKG_SOURCE_VERSION:=${tcping_commit}|" package/passwall_packages/tcping/Makefile
         sed -i "s|^PKG_MIRROR_HASH:=.*$|PKG_MIRROR_HASH:=skip|" package/passwall_packages/tcping/Makefile
-        log "tcping -> ${tcping_commit:0:7}"
+        if grep -qxF "PKG_SOURCE_VERSION:=${tcping_commit}" package/passwall_packages/tcping/Makefile \
+            && grep -qxF "PKG_MIRROR_HASH:=skip" package/passwall_packages/tcping/Makefile; then
+            log "tcping -> ${tcping_commit:0:7}"
+        else
+            log "WARN: tcping Makefile 版本替换未命中"
+        fi
     else
         log "WARN: 无法获取 tcping 最新提交，保留原版本"
     fi
@@ -849,13 +901,13 @@ log "写入运行时优化文件"
 mkdir -p files/etc/sysctl.d files/etc/modprobe.d files/etc/uci-defaults files/etc/hotplug.d/net files/etc/hotplug.d/iface files/etc/rc.d files/etc/apk/keys
 
 # nikki / passwall apk 源公钥
-curl -fsSL --retry 3 --retry-all-errors "https://nikkinikki.pages.dev/public-key.pem" \
+curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-all-errors "https://nikkinikki.pages.dev/public-key.pem" \
     -o files/etc/apk/keys/nikki.pem
 if ! grep -q 'BEGIN PUBLIC KEY' files/etc/apk/keys/nikki.pem; then
     log "ERROR: nikki feed 公钥下载失败"
     exit 1
 fi
-curl -fsSL --retry 3 --retry-all-errors "https://master.dl.sourceforge.net/project/openwrt-passwall-build/apk.pub" \
+curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-all-errors "https://master.dl.sourceforge.net/project/openwrt-passwall-build/apk.pub" \
     -o files/etc/apk/keys/openwrt-passwall-build.pem
 if ! grep -q 'BEGIN PUBLIC KEY' files/etc/apk/keys/openwrt-passwall-build.pem; then
     log "ERROR: passwall feed 公钥下载失败"
@@ -925,8 +977,26 @@ if uci -q get firewall.@zone[0] >/dev/null 2>&1 && [ "$(uci -q get firewall.@zon
 		uci -q add_list firewall.@zone[0].network='wan6'
 	fi
 fi
-if ! uci -q get network.wan >/dev/null 2>&1 && uci -q get firewall.@zone[1] >/dev/null 2>&1 && [ "$(uci -q get firewall.@zone[1].name)" = "wan" ]; then
-	uci -q delete firewall.@zone[1]
+if ! uci -q get network.wan >/dev/null 2>&1; then
+	if uci -q get firewall.@zone[1] >/dev/null 2>&1 && [ "$(uci -q get firewall.@zone[1].name)" = "wan" ]; then
+		uci -q delete firewall.@zone[1]
+	fi
+	i=0
+	while uci -q get "firewall.@forwarding[$i]" >/dev/null 2>&1; do
+		if [ "$(uci -q get "firewall.@forwarding[$i].src")" = "wan" ] || [ "$(uci -q get "firewall.@forwarding[$i].dest")" = "wan" ]; then
+			uci -q delete "firewall.@forwarding[$i]"
+		else
+			i=$((i + 1))
+		fi
+	done
+	i=0
+	while uci -q get "firewall.@rule[$i]" >/dev/null 2>&1; do
+		if [ "$(uci -q get "firewall.@rule[$i].src")" = "wan" ] || [ "$(uci -q get "firewall.@rule[$i].dest")" = "wan" ]; then
+			uci -q delete "firewall.@rule[$i]"
+		else
+			i=$((i + 1))
+		fi
+	done
 fi
 uci -q commit firewall
 exit 0
@@ -937,7 +1007,10 @@ chmod 755 files/etc/uci-defaults/99-firewall-flow-offload
 cat > files/etc/firewall.user <<'EOF'
 #!/bin/sh
 # 独立表优先级早于 PassWall2(-151)，仅作用于 eth0 转发/入站，不干扰本机 OxiDNS 上游
-nft list table inet n1guard >/dev/null 2>&1 && nft delete table inet n1guard
+if command -v flock >/dev/null 2>&1; then
+	exec 9>/var/lock/n1guard.lock
+	flock -w 10 9 || { logger -t n1guard "lock timeout, skip reload"; exit 1; }
+fi
 
 wg_rules=""
 for p in $(
@@ -961,7 +1034,9 @@ for pfx in $(
 		iifname \"eth0\" ip6 saddr ${pfx} counter accept comment \"v6guard-allow-lan-gua\""
 done
 
-nft -f - <<NFT
+if ! nft -f - <<NFT; then
+add table inet n1guard
+delete table inet n1guard
 table inet n1guard {
 	chain input_guard {
 		type filter hook input priority filter - 1; policy accept;
@@ -976,11 +1051,11 @@ table inet n1guard {
 
 	chain prerouting_guard {
 		type filter hook prerouting priority mangle - 2; policy accept;
-		iifname "eth0" fib daddr type != local ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport { 443, 8443 } counter reject comment "quicguard-reject-v4"
+		iifname "eth0" fib daddr type != local ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16 } udp dport { 443, 8443 } counter reject comment "quicguard-reject-v4"
 		iifname "eth0" fib daddr type != local ip6 daddr != { fc00::/7, fe80::/10 } udp dport { 443, 8443 } counter reject comment "quicguard-reject-v6"
-		iifname "eth0" fib daddr type != local ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 853 counter reject with tcp reset comment "dotguard-tcp-v4"
+		iifname "eth0" fib daddr type != local ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 853 counter reject with tcp reset comment "dotguard-tcp-v4"
 		iifname "eth0" fib daddr type != local ip6 daddr != { fc00::/7, fe80::/10 } tcp dport 853 counter reject with tcp reset comment "dotguard-tcp-v6"
-		iifname "eth0" fib daddr type != local ip daddr != { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } udp dport 853 counter reject comment "dotguard-udp-v4"
+		iifname "eth0" fib daddr type != local ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16 } udp dport 853 counter reject comment "dotguard-udp-v4"
 		iifname "eth0" fib daddr type != local ip6 daddr != { fc00::/7, fe80::/10 } udp dport 853 counter reject comment "dotguard-udp-v6"
 	}
 
@@ -991,8 +1066,12 @@ table inet n1guard {
 	}
 }
 NFT
+	logger -t n1guard "failed to load inet n1guard table"
+fi
 
-[ -f /etc/oxidns/rules/httpdns-fw.nft ] && nft -f /etc/oxidns/rules/httpdns-fw.nft
+if [ -f /etc/oxidns/rules/httpdns-fw.nft ] && ! nft -f /etc/oxidns/rules/httpdns-fw.nft; then
+	logger -t n1guard "failed to load /etc/oxidns/rules/httpdns-fw.nft"
+fi
 exit 0
 EOF
 
@@ -1036,9 +1115,11 @@ if [ -f /etc/config/ksmbd ] && ! grep -q '^config share' /etc/config/ksmbd; then
 		[ -x "/etc/init.d/$s" ] && /etc/init.d/"$s" disable >/dev/null 2>&1 || true
 	done
 fi
-# 未启用 Tailscale 时禁用守护进程，避免未登录常驻与日志刷屏
-if [ "$(uci -q get tailscale.settings.service_enabled)" != "1" ] && [ -x /etc/init.d/tailscale ]; then
-	/etc/init.d/tailscale disable >/dev/null 2>&1 || true
+# 未启用 Tailscale 时禁用守护进程并同步 service_enabled='0'，避免 UI 脱节与未登录常驻刷屏
+ts_en="$(uci -q get tailscale.settings.service_enabled 2>/dev/null || true)"
+if [ "$ts_en" = "0" ] || { [ -z "$ts_en" ] && [ ! -s /etc/tailscale/tailscaled.state ]; }; then
+	[ -f /etc/config/tailscale ] && uci -q get tailscale.settings >/dev/null 2>&1 && uci -q set tailscale.settings.service_enabled='0'
+	[ -x /etc/init.d/tailscale ] && /etc/init.d/tailscale disable >/dev/null 2>&1 || true
 fi
 # 关闭 Tailscale 冗余日志，避免持续冲刷 128KB syslog 环形缓冲
 if [ -f /etc/config/tailscale ] && uci -q get tailscale.settings >/dev/null 2>&1; then
@@ -1066,11 +1147,12 @@ if [ -f /etc/config/oxidns ] && uci -q get oxidns.main >/dev/null 2>&1; then
 	uci -q commit oxidns
 fi
 # 按需启用的辅助服务未显式开启时默认停用，避免默认常驻或空监听端口
-for s in nikki passwall2_server; do
-	if [ -x "/etc/init.d/$s" ] && [ "$(uci -q get "${s}.@global[0].enabled" 2>/dev/null || uci -q get "${s}.config.enabled" 2>/dev/null)" != "1" ]; then
-		/etc/init.d/"$s" disable >/dev/null 2>&1 || true
-	fi
-done
+if [ -x /etc/init.d/nikki ] && [ "$(uci -q get nikki.config.enabled 2>/dev/null)" != "1" ]; then
+	/etc/init.d/nikki disable >/dev/null 2>&1 || true
+fi
+if [ -x /etc/init.d/passwall2_server ] && [ "$(uci -q get passwall2_server.global.enable 2>/dev/null)" != "1" ]; then
+	/etc/init.d/passwall2_server disable >/dev/null 2>&1 || true
+fi
 if [ -x /etc/init.d/vlmcsd ] && [ "$(uci -q get vlmcsd.config.enabled 2>/dev/null)" != "1" ]; then
 	/etc/init.d/vlmcsd disable >/dev/null 2>&1 || true
 fi
@@ -1185,19 +1267,21 @@ chmod 755 files/etc/rc.d/S96-disable-wifi
 
 cat > files/etc/hotplug.d/iface/95-airconnect-v6 <<'EOF'
 #!/bin/sh
-# 上游 IPv6 前缀变更时重启 airconnect，避免 airupnp 绑定已失效的旧地址
+# 上游 IPv6 前缀变更时防抖重启 airconnect，避免 airupnp 绑定已失效的旧地址
 [ "$INTERFACE" = "wan6" ] || exit 0
 [ "$ACTION" = "ifup" -o "$ACTION" = "ifupdate" ] || exit 0
 [ -x /etc/init.d/airconnect ] || exit 0
 /etc/init.d/airconnect enabled || exit 0
 [ "$(uci -q get airconnect.config.enabled)" = "1" ] || exit 0
 
-if command -v flock >/dev/null 2>&1; then
-	exec 9>/var/lock/airconnect-v6.lock
-	flock -n 9 || exit 0
-fi
-
-/etc/init.d/airconnect restart >/dev/null 2>&1 &
+(
+	if command -v flock >/dev/null 2>&1; then
+		exec 9>/var/lock/airconnect-v6.lock
+		flock -w 15 9 || exit 0
+	fi
+	sleep 2
+	/etc/init.d/airconnect restart >/dev/null 2>&1 9>&- || true
+) >/dev/null 2>&1 &
 exit 0
 EOF
 
@@ -1205,15 +1289,10 @@ chmod 755 files/etc/hotplug.d/iface/95-airconnect-v6
 
 cat > files/etc/hotplug.d/iface/96-n1guard-v6 <<'EOF'
 #!/bin/sh
-# 上游 IPv6 前缀变更时刷新 n1guard，保持同网段 /64 白名单与当前前缀一致
+# 上游 IPv6 前缀变更时刷新 n1guard，由 firewall.user 内部阻塞锁串行化防止并发或丢尾事件
 [ "$INTERFACE" = "wan6" ] || exit 0
 [ "$ACTION" = "ifup" -o "$ACTION" = "ifupdate" ] || exit 0
 [ -x /etc/firewall.user ] || exit 0
-
-if command -v flock >/dev/null 2>&1; then
-	exec 9>/var/lock/n1guard-v6.lock
-	flock -n 9 || exit 0
-fi
 
 /etc/firewall.user >/dev/null 2>&1 || true
 exit 0
@@ -1362,28 +1441,27 @@ chmod 755 files/etc/uci-defaults/99-distfeeds-video
 
 cat > files/etc/uci-defaults/99-amlogic-backup-fix <<'EOF'
 #!/bin/sh
-# 避免 ./etc/nikki/ 整目录备份在跨版本还原时把旧版程序脚本覆盖到新固件
+# 细化 nikki 路径并移除 firewall.user/dropbear/bandix，补齐 oxidns/openlist2，避免跨版本还原覆盖固件脚本
 list="/etc/amlogic_backup_list.conf"
 [ -f "$list" ] || exit 0
 
+tmp="$(mktemp)"
+grep -vxE '^\./(etc/nikki/|etc/firewall\.user|usr/share/bandix/|etc/config/bandix|etc/dropbear/|etc/config/dropbear)$' "$list" > "$tmp" || true
 if grep -qxF './etc/nikki/' "$list"; then
-	tmp="$(mktemp)"
-	grep -vxF './etc/nikki/' "$list" > "$tmp"
 	for p in ./etc/nikki/profiles/ ./etc/nikki/subscriptions/ ./etc/nikki/mixin.yaml ./etc/nikki/run/providers/ ./etc/nikki/run/cache.db; do
 		grep -qxF "$p" "$tmp" || printf '%s\n' "$p" >> "$tmp"
 	done
-	mv "$tmp" "$list"
 fi
-if grep -qE '^\./(usr/share/bandix/|etc/config/bandix)$' "$list"; then
-	tmp="$(mktemp)"
-	grep -vxE '^\./(usr/share/bandix/|etc/config/bandix)$' "$list" > "$tmp"
-	mv "$tmp" "$list"
+for p in ./etc/oxidns/ ./etc/openlist2/; do
+	grep -qxF "$p" "$tmp" || printf '%s\n' "$p" >> "$tmp"
+done
+
+if cmp -s "$tmp" "$list"; then
+	rm -f "$tmp"
+else
+	mv -f "$tmp" "$list"
 fi
-if grep -qE '^\./(etc/dropbear/|etc/config/dropbear)$' "$list"; then
-	tmp="$(mktemp)"
-	grep -vxE '^\./(etc/dropbear/|etc/config/dropbear)$' "$list" > "$tmp"
-	mv "$tmp" "$list"
-fi
+chmod 644 "$list"
 exit 0
 EOF
 
@@ -1507,7 +1585,7 @@ cat > files/etc/hotplug.d/net/01-maximize_nic_rx_tx_buffers <<'EOF'
 #!/bin/sh
 [ "$ACTION" = "add" ] || exit 0
 [ -z "$DEVICENAME" ] && exit 0
-case "$DEVICENAME" in wlan*) exit 0 ;; esac
+case "$DEVICENAME" in eth0|wlan*) exit 0 ;; esac
 
 command -v ethtool >/dev/null 2>&1 || exit 0
 
@@ -1523,12 +1601,14 @@ TX_MAX="$(printf '%s\n' "$ETHTOOL_G" | awk '/Pre-set maximums:/{s=1;next} /Curre
 RX_CUR="$(printf '%s\n' "$ETHTOOL_G" | awk '/Current hardware settings:/{s=1;next} s && /^RX:/{print $2; exit}')"
 TX_CUR="$(printf '%s\n' "$ETHTOOL_G" | awk '/Current hardware settings:/{s=1;next} s && /^TX:/{print $2; exit}')"
 
+set --
 if [ -n "$RX_MAX" ] && [ "$RX_MAX" != "0" ] && [ "${RX_CUR:-0}" -lt "$RX_MAX" ] 2>/dev/null; then
-    ethtool -G "$NIC" rx "$RX_MAX" 2>/dev/null
+    set -- "$@" rx "$RX_MAX"
 fi
 if [ -n "$TX_MAX" ] && [ "$TX_MAX" != "0" ] && [ "${TX_CUR:-0}" -lt "$TX_MAX" ] 2>/dev/null; then
-    ethtool -G "$NIC" tx "$TX_MAX" 2>/dev/null
+    set -- "$@" tx "$TX_MAX"
 fi
+[ $# -gt 0 ] && ethtool -G "$NIC" "$@" 2>/dev/null
 
 if ethtool -c "$NIC" 2>/dev/null | grep -q "Adaptive RX:"; then
     ethtool -C "$NIC" adaptive-rx on adaptive-tx on >/dev/null 2>&1
@@ -1546,10 +1626,6 @@ log "运行时优化文件写入成功"
 # ---------------------------------------------------------------------------
 # 7/9 应用包内补丁
 # ---------------------------------------------------------------------------
-luci_coll="feeds/luci/collections/luci/Makefile"
-if [ -f "$luci_coll" ]; then
-    sed -i '/luci-app-attendedsysupgrade/d' "$luci_coll"
-fi
 oxidns_init="$(find package/luci-app-oxidns -path '*/etc/init.d/oxidns' 2>/dev/null | head -n1 || true)"
 if [ -n "$oxidns_init" ] && [ -f "$oxidns_init" ]; then
     if ! grep -q 'procd_set_param limits nofile=' "$oxidns_init"; then
