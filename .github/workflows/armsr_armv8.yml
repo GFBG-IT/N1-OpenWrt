@@ -87,7 +87,8 @@ jobs:
           cp -a armsr/armv8/N1/files/. openwrt/files/
         fi
         mv armsr/armv8/N1/.config openwrt/.config
-        chmod -R 755 openwrt
+        find openwrt/files/etc/uci-defaults openwrt/files/etc/rc.d openwrt/files/etc/bin openwrt/files/etc/hotplug.d -type f -exec chmod 755 {} + 2>/dev/null || true
+        [ -f openwrt/files/etc/firewall.user ] && chmod 755 openwrt/files/etc/firewall.user || true
 
     - name: Download package
       working-directory: ./openwrt
@@ -151,7 +152,9 @@ jobs:
           etc/uci-defaults/99-firewall-v6-quic-guard \
           etc/uci-defaults/99-disable-unused-services \
           etc/modprobe.d/blacklist-brcmfmac.conf \
+          etc/modprobe.d/nf_conntrack.conf \
           etc/uci-defaults/99-disable-brcmfmac \
+          etc/uci-defaults/99-system-logsize \
           etc/bin/refresh-ll.sh \
           etc/firewall.user \
           etc/uci-defaults/99-hold-core-packages \
@@ -168,8 +171,6 @@ jobs:
           etc/ssh/ssh_config \
           etc/uci-defaults/99-mitigations-off \
           usr/bin/openlist2 usr/bin/ddnstox \
-          usr/bin/bandix etc/config/bandix etc/init.d/bandix \
-          usr/libexec/rpcd/luci.bandix usr/share/luci/menu.d/luci-app-bandix.json \
           usr/bin/xray usr/bin/sing-box \
           usr/bin/tcping usr/bin/geoview \
           usr/bin/oxidns etc/config/oxidns etc/init.d/oxidns etc/oxidns/config.yaml \
@@ -186,6 +187,14 @@ jobs:
           usr/share/passwall2/0_default_config \
           etc/init.d/nikki \
           usr/sbin/sshd \
+          usr/libexec/ssh-openssh \
+          usr/sbin/ss \
+          usr/libexec/lsusb-usbutils \
+          usr/bin/etherwake \
+          usr/bin/hd-idle \
+          usr/sbin/smartctl \
+          usr/bin/watchcat.sh \
+          usr/bin/tmux \
           root/.bashrc root/.bash_profile \
           bin/bash; do
           grep -qE "(^|/)${f}$" "$members" || { echo "MISSING: ${f}"; missing=$((missing + 1)); }

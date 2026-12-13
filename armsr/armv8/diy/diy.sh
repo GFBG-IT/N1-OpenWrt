@@ -73,15 +73,24 @@ github_latest_tag() {
 }
 
 fetch_sha256() {
-    local url="$1"
+    local url="$1" dest="${2:-}"
     local tmp hash
-    tmp="$(mktemp)"
+    if [ -n "$dest" ]; then
+        mkdir -p "$(dirname "$dest")"
+        tmp="$(mktemp "$(dirname "$dest")/.tmp.XXXXXX")"
+    else
+        tmp="$(mktemp)"
+    fi
     if ! curl -fsSL --retry 3 --retry-all-errors "$url" -o "$tmp"; then
         rm -f "$tmp"
         return 1
     fi
     hash="$(sha256sum "$tmp" | awk '{print $1}')"
-    rm -f "$tmp"
+    if [ -n "$dest" ]; then
+        mv -f "$tmp" "$dest"
+    else
+        rm -f "$tmp"
+    fi
     printf '%s\n' "$hash"
 }
 
@@ -105,7 +114,7 @@ update_pkg_version() {
     fi
 
     ver="${tag#v}"
-    hash="$(fetch_sha256 "${hash_tpl//%s/${ver}}" || true)"
+    hash="$(fetch_sha256 "${hash_tpl//%s/${ver}}" "dl/${name}-${ver}.tar.gz" || true)"
     if [ -z "$hash" ]; then
         if [ "$critical" = 1 ]; then
             log "ERROR: ${name} 源码下载失败"
@@ -272,12 +281,8 @@ new_func = r'''export function process_list() {
 
 	const t0 = cpu_total();
 
-	/* 间隔一个短窗口，让 %CPU 有差分可算（busybox sleep 不支持小数，改用 uptime 忙等） */
-	const up0 = +(split(readfile('/proc/uptime'), ' ')[0]);
-	let upn = up0;
-
-	while (upn - up0 < 0.2)
-		upn = +(split(readfile('/proc/uptime'), ' ')[0]);
+	/* 间隔 200ms 计算 %CPU 差分（ucode 原生毫秒级 sleep） */
+	sleep(200);
 
 	const dtot = (cpu_total() - t0) || 1;
 
@@ -316,6 +321,8 @@ new_func = r'''export function process_list() {
 		const st = readfile(`/proc/${pid}/status`);
 		const um = st ? match(st, /Uid:\x09([0-9]+)/) : null;
 		const user = um ? (users[um[1]] ?? um[1]) : 'root';
+		const rm = st ? match(st, /VmRSS:[ \t]+([0-9]+)/) : null;
+		const rss = rm ? +rm[1] : 0;
 
 		const dcpu = (utime + stime) - (first[pid] ?? (utime + stime));
 
@@ -325,7 +332,7 @@ new_func = r'''export function process_list() {
 			USER: user,
 			STAT: f[0],
 			VSZ: int(vsize / 1024),
-			'%MEM': (memtotal ? int((vsize / 1024) * 100 / memtotal) : 0) + '%',
+			'%MEM': (memtotal ? int(rss * 100 / memtotal) : 0) + '%',
 			'%CPU': (dcpu > 0 ? int(dcpu * 100 / dtot) : 0) + '%',
 			COMMAND: command
 		});
@@ -381,21 +388,6 @@ clone_bg https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community clone/t
 clone_bg https://github.com/ophub/luci-app-amlogic clone/amlogic ""
 clone_bg https://github.com/jerrykuku/luci-theme-argon clone/argon ""
 clone_bg https://github.com/sbwml/autocore-arm clone/autocore openwrt-25.12
-# bandix tag 与资产可能不同步，资产可下载才采用，失败回退 v0.12.12
-bandix_tag="$(github_latest_tag https://github.com/timsaya/openwrt-bandix.git 'v*' '^v[0-9]+(\.[0-9]+)+(-r[0-9]+)?$' || true)"
-bandix_tag="${bandix_tag:-v0.12.12}"
-bandix_core="${bandix_tag#v}"
-bandix_core="${bandix_core%%-r*}"
-if ! curl -fsIL --retry 2 "https://github.com/timsaya/bandix/releases/download/v${bandix_core}/bandix-${bandix_core}-aarch64-unknown-linux-musl.tar.gz" > /dev/null 2>&1; then
-    log "WARN: bandix ${bandix_tag} 的核心资产不可下载，回退自洽 tag v0.12.12"
-    bandix_tag="v0.12.12"
-    bandix_core="0.12.12"
-fi
-bandixluci_tag="$(github_latest_tag https://github.com/timsaya/luci-app-bandix.git 'v*' '^v[0-9]+(\.[0-9]+)+(-r[0-9]+)?$' || true)"
-bandixluci_tag="${bandixluci_tag:-v0.12.12-r5}"
-log "bandix -> ${bandix_tag} / luci-app-bandix -> ${bandixluci_tag}"
-clone_bg https://github.com/timsaya/openwrt-bandix clone/bandix "$bandix_tag"
-clone_bg https://github.com/timsaya/luci-app-bandix clone/bandixluci "$bandixluci_tag"
 clone_bg https://github.com/OneNAS-space/vlmcsd clone/vlmcsd ""
 clone_bg https://github.com/OneNAS-space/luci-app-vlmcsd clone/vlmcsdluci ""
 clone_bg https://github.com/sbwml/luci-app-airconnect clone/airconnect ""
@@ -450,6 +442,50 @@ else
     exit 1
 fi
 
+# 补齐 Xray sniffing_override_dest=1 排除域名（保留完整域名分流，仅排除伪 SNI / 调度 IP 敏感服务）
+P2_EXCLUDED=package/passwall2/luci-app-passwall2/root/usr/share/passwall2/domains_excluded
+if [ -f "$P2_EXCLUDED" ]; then
+    cat > "$P2_EXCLUDED" <<'EOF'
+# 无点号伪 SNI / 局域网主机名
+dotless:
+Mijia Cloud
+
+# 小米 / 米家智能家居（IoT 长连调度 / App 主控 / 物模型）
+domain:io.mi.com
+domain:home.mi.com
+domain:miot-spec.org
+domain:mijia.tech
+
+# 向日葵 / 贝锐远程桌面（主控 / 调度 / 中转 / 资源）
+domain:oray.com
+domain:oray.net
+domain:orayimg.com
+domain:sunlogin.net
+
+# 网易 UU 远程（原 GameViewer：主控 / 调度 / 节点中转）
+domain:uuyc.163.com
+domain:gv.163.com
+domain:uu.163.com
+domain:163jiasu.com
+domain:gameviewer.cn
+
+# Apple APNs 推送与 iMessage/FaceTime 注册（不排除整段 apple.com，避免破坏 Apple_Proxy 分流）
+domain:push.apple.com
+domain:ess.apple.com
+
+# 微信 C2C 媒体/文件传输
+domain:c2c.wechat.com
+
+# Vivox 游戏语音
+domain:vivox.com
+EOF
+    for p2_ex in 'dotless:' 'domain:io.mi.com' 'domain:home.mi.com' 'domain:oray.com' 'domain:oray.net' 'domain:sunlogin.net' 'domain:uuyc.163.com' 'domain:163jiasu.com' 'domain:push.apple.com' 'domain:c2c.wechat.com' 'domain:vivox.com'; do
+        grep -qxF "$p2_ex" "$P2_EXCLUDED" || { log "ERROR: passwall2 domains_excluded 写入校验失败：${p2_ex}"; exit 1; }
+    done
+else
+    log "WARN: 未找到 passwall2 domains_excluded，跳过排除域名补齐"
+fi
+
 # luci-app-oxidns
 install_pkg clone/oxidnsluci package/luci-app-oxidns
 
@@ -462,8 +498,9 @@ PKG_NAME:=oxidns
 PKG_VERSION:=1.7.1
 PKG_RELEASE:=1
 
-PKG_SOURCE:=oxidns-aarch64-unknown-linux-musl.tar.gz
+PKG_SOURCE:=oxidns-$(PKG_VERSION)-aarch64-unknown-linux-musl.tar.gz
 PKG_SOURCE_URL:=https://github.com/svenshi/oxidns/releases/download/v$(PKG_VERSION)/
+PKG_SOURCE_URL_FILE:=oxidns-aarch64-unknown-linux-musl.tar.gz
 PKG_HASH:=2e58721f840c3a4f1b92ed953857f14a65d2e825f8072917c262f7e34e2f21bd
 PKG_BUILD_DIR:=$(BUILD_DIR)/oxidns-$(PKG_VERSION)
 
@@ -551,14 +588,14 @@ if command -v upx >/dev/null 2>&1; then
 fi
 
 install_pkg clone/amlogic/luci-app-amlogic feeds/luci/applications/luci-app-amlogic
-# 扩展默认升级保留清单，避免全新刷机后下一次升级丢失 OxiDNS / Bandix 配置
+# 扩展默认升级保留清单，避免全新刷机后下一次升级丢失 OxiDNS 配置
 amlogic_bak="feeds/luci/applications/luci-app-amlogic/root/usr/sbin/openwrt-backup"
 if [ -f "$amlogic_bak" ] && grep -q '^\./etc/amlogic_backup_list\.conf \\$' "$amlogic_bak"; then
     if ! grep -q '^\./etc/oxidns/' "$amlogic_bak"; then
-        sed -i 's|^\(\./etc/amlogic_backup_list\.conf \\\)$|\1\n./etc/oxidns/ \\\n./usr/share/bandix/ \\|' "$amlogic_bak"
+        sed -i 's|^\(\./etc/amlogic_backup_list\.conf \\\)$|\1\n./etc/oxidns/ \\|' "$amlogic_bak"
     fi
-    if grep -q '^\./etc/oxidns/ \\$' "$amlogic_bak" && grep -q '^\./usr/share/bandix/ \\$' "$amlogic_bak"; then
-        log "openwrt-backup 默认清单已补齐 oxidns / bandix"
+    if grep -q '^\./etc/oxidns/ \\$' "$amlogic_bak"; then
+        log "openwrt-backup 默认清单已补齐 oxidns"
     else
         log "WARN: openwrt-backup 默认清单补齐未生效（上游漂移）"
     fi
@@ -569,31 +606,6 @@ fi
 # argon 3.0 合一，禁引 argon-config（文件冲突）
 rm -rf feeds/luci/applications/luci-app-argon-config
 install_pkg clone/argon feeds/luci/themes/luci-theme-argon
-
-# bandix
-install_pkg clone/bandix/openwrt-bandix package/bandix
-install_pkg clone/bandixluci/luci-app-bandix package/luci-app-bandix
-# 上游默认监控 br-lan，N1 的 LAN 是 eth0，不改则启用监控后取不到数据
-bandix_cfg="package/bandix/files/bandix.config"
-if [ -f "$bandix_cfg" ]; then
-    sed -i "s|option iface 'br-lan'|option iface 'eth0'|" "$bandix_cfg"
-fi
-if [ -f "$bandix_cfg" ] && grep -q "option iface 'eth0'" "$bandix_cfg"; then
-    log "bandix 默认监控接口已对齐 eth0"
-else
-    log "WARN: bandix 默认监控接口仍为 br-lan，需在 LuCI 手动改为 eth0"
-fi
-# findrev 无 .git 回退 0
-bandix_luci_mk="package/luci-app-bandix/Makefile"
-if [ -f "$bandix_luci_mk" ]; then
-    sed -i '/^# Rebuild language packages when a package revision changes without a PO commit\.$/d' "$bandix_luci_mk"
-    sed -i 's|^PKG_PO_VERSION=.*$|PKG_PO_VERSION:=$(PKG_VERSION)|' "$bandix_luci_mk"
-fi
-if [ -f "$bandix_luci_mk" ] && grep -q '^PKG_PO_VERSION:=\$(PKG_VERSION)$' "$bandix_luci_mk"; then
-    log "luci-app-bandix PO 版本已固定为 \$(PKG_VERSION)"
-else
-    log "WARN: luci-app-bandix 的 PKG_PO_VERSION 未固定，i18n 包版本可能回退为 0"
-fi
 
 # luci-app-vlmcsd
 install_pkg clone/vlmcsd package/vlmcsd
@@ -607,7 +619,7 @@ install_pkg clone/airconnect/luci-app-airconnect package/luci-app-airconnect
 install_pkg clone/ngtcp2 feeds/packages/libs/ngtcp2
 install_pkg clone/nghttp3 feeds/packages/libs/nghttp3
 
-log "组件落盘完成（golang / passwall×2 / oxidns / openlist2 / ddnstox / nikki / autocore / amlogic / argon / bandix / vlmcsd / airconnect / ngtcp2+nghttp3）"
+log "组件落盘完成（golang / passwall×2 / oxidns / openlist2 / ddnstox / nikki / autocore / amlogic / argon / vlmcsd / airconnect / ngtcp2+nghttp3）"
 
 # ---- 4.3 统一确定外部组件版本 ----------------------------------------------
 log "确定外部组件版本 ..."
@@ -681,7 +693,7 @@ stage3_oxidns() {
     [ -n "$ox_tag" ] || { log "WARN: 无法获取 oxidns 版本，保留内置回退版本"; return 0; }
     ox_ver="${ox_tag#v}"
     # 资产名按 aarch64 字面写
-    ox_hash="$(fetch_sha256 "https://github.com/svenshi/oxidns/releases/download/v${ox_ver}/oxidns-aarch64-unknown-linux-musl.tar.gz" || true)"
+    ox_hash="$(fetch_sha256 "https://github.com/svenshi/oxidns/releases/download/v${ox_ver}/oxidns-aarch64-unknown-linux-musl.tar.gz" "dl/oxidns-${ox_ver}-aarch64-unknown-linux-musl.tar.gz" || true)"
     if [ -z "$ox_hash" ]; then
         log "WARN: oxidns ${ox_tag} 资产下载失败，保留内置回退版本"
         return 0
@@ -697,8 +709,8 @@ stage3_geodata() {
     geoip_tag="$(github_latest_tag https://github.com/Loyalsoldier/geoip.git '*' '^[0-9]{12}$' || true)"
     geosite_tag="$(github_latest_tag https://github.com/Loyalsoldier/v2ray-rules-dat.git '*' '^[0-9]{12}$' || true)"
     if [ -n "$geoip_tag" ] && [ -n "$geosite_tag" ]; then
-        geoip_hash="$(fetch_sha256 "https://github.com/Loyalsoldier/geoip/releases/download/${geoip_tag}/geoip.dat" || true)"
-        geosite_hash="$(fetch_sha256 "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/${geosite_tag}/geosite.dat" || true)"
+        geoip_hash="$(fetch_sha256 "https://github.com/Loyalsoldier/geoip/releases/download/${geoip_tag}/geoip.dat" "dl/geoip.dat.${geoip_tag}" || true)"
+        geosite_hash="$(fetch_sha256 "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/${geosite_tag}/geosite.dat" "dl/geosite.dat.${geosite_tag}" || true)"
         if [ -n "$geoip_hash" ] && [ -n "$geosite_hash" ]; then
             sed -i "s|^GEOIP_VER:=.*$|GEOIP_VER:=${geoip_tag}|" package/passwall_packages/v2ray-geodata/Makefile
             sed -i "s|^GEOSITE_VER:=.*$|GEOSITE_VER:=${geosite_tag}|" package/passwall_packages/v2ray-geodata/Makefile
@@ -708,6 +720,8 @@ stage3_geodata() {
         else
             log "WARN: geo 数据下载失败，保留原版本"
         fi
+    else
+        log "WARN: 无法获取 geo 数据版本，保留原版本"
     fi
 }
 stage3_bg geodata stage3_geodata
@@ -721,12 +735,16 @@ stage3_ddnstox() {
         | sed 's|^ddnsto-custom-binary-||; s|\.tar\.gz$||' \
         | sort -Vu | tail -n1)"
     if [ -n "$ddnsto_ver" ]; then
-        ddnsto_hash="$(fetch_sha256 "https://fw0.koolcenter.com/binary/ddnsto/op_custom/ddnsto-custom-binary-${ddnsto_ver}.tar.gz" || true)"
+        ddnsto_hash="$(fetch_sha256 "https://fw0.koolcenter.com/binary/ddnsto/op_custom/ddnsto-custom-binary-${ddnsto_ver}.tar.gz" "dl/ddnsto-custom-binary-${ddnsto_ver}.tar.gz" || true)"
         if [ -n "$ddnsto_hash" ]; then
             sed -i "s|^PKG_VERSION:=.*$|PKG_VERSION:=${ddnsto_ver}|" package/ddnstox/ddnstox/Makefile
             sed -i "s|^PKG_HASH:=.*$|PKG_HASH:=${ddnsto_hash}|" package/ddnstox/ddnstox/Makefile
             log "ddnstox -> ${ddnsto_ver}"
+        else
+            log "WARN: ddnstox ${ddnsto_ver} 下载失败，保留原版本"
         fi
+    else
+        log "WARN: 无法获取 ddnstox 最新版本，保留原版本"
     fi
 }
 stage3_bg ddnstox stage3_ddnstox
@@ -739,6 +757,8 @@ stage3_tcping() {
         sed -i "s|^PKG_SOURCE_VERSION:=.*$|PKG_SOURCE_VERSION:=${tcping_commit}|" package/passwall_packages/tcping/Makefile
         sed -i "s|^PKG_MIRROR_HASH:=.*$|PKG_MIRROR_HASH:=skip|" package/passwall_packages/tcping/Makefile
         log "tcping -> ${tcping_commit:0:7}"
+    else
+        log "WARN: 无法获取 tcping 最新提交，保留原版本"
     fi
 }
 stage3_bg tcping stage3_tcping
@@ -846,7 +866,10 @@ log "nikki / passwall feed 公钥写入完成"
 cat > files/etc/sysctl.d/20-network-tuning.conf <<'EOF'
 # N1 网络性能调优：BBR 配套 fq + TCP 缓冲
 net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
 net.core.netdev_max_backlog=2048
+net.core.netdev_budget=600
+net.core.netdev_budget_usecs=8000
 net.core.rmem_max=8388608
 net.core.wmem_max=8388608
 net.ipv4.tcp_rmem=4096 131072 8388608
@@ -876,6 +899,7 @@ cat > files/etc/uci-defaults/99-zram-size <<'EOF'
 # flippy 打包会把 system.zram_size_mb 置 0，恢复为 256MB
 if uci -q get system.@system[0] >/dev/null 2>&1; then
 	uci -q set system.@system[0].zram_size_mb='256'
+	uci -q set system.@system[0].zram_comp_algo='lz4'
 	uci -q commit system
 fi
 exit 0
@@ -914,16 +938,28 @@ cat > files/etc/firewall.user <<'EOF'
 # 独立表优先级早于 PassWall2(-151)，仅作用于 eth0 转发/入站，不干扰本机 OxiDNS 上游
 nft list table inet n1guard >/dev/null 2>&1 && nft delete table inet n1guard
 
-nft -f - <<'NFT'
+wg_rules=""
+for p in $(
+	for sec in $(uci show network 2>/dev/null | sed -n "s/^network\.\([^.=]*\)\.proto='wireguard'$/\1/p"); do
+		uci -q get "network.${sec}.listen_port" 2>/dev/null
+	done | grep -E '^[0-9]+$' | sort -u
+); do
+	if [ "$p" -ge 1 ] && [ "$p" -le 65535 ]; then
+		wg_rules="${wg_rules}
+		iifname \"eth0\" meta nfproto ipv6 udp dport ${p} counter accept comment \"v6guard-allow-wireguard\""
+	fi
+done
+
+nft -f - <<NFT
 table inet n1guard {
 	chain input_guard {
 		type filter hook input priority filter - 1; policy accept;
-		iifname "eth0" meta l4proto { tcp, udp } th dport 2003 counter drop comment "psw2-block-lan-2003"
+		iifname "eth0" meta l4proto { tcp, udp } th dport { 2001, 2003 } counter drop comment "psw2-block-lan-tproxy"
 		iifname "eth0" meta nfproto ipv6 ct state established,related counter accept comment "v6guard-allow-estab"
 		iifname "eth0" ip6 saddr fe80::/10 counter accept comment "v6guard-allow-linklocal"
 		iifname "eth0" ip6 saddr fc00::/7 counter accept comment "v6guard-allow-ula"
 		iifname "eth0" meta nfproto ipv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert, packet-too-big } counter accept comment "v6guard-allow-icmpv6"
-		iifname "eth0" meta nfproto ipv6 udp dport 41641 counter accept comment "v6guard-allow-tailscale"
+		iifname "eth0" meta nfproto ipv6 udp dport 41641 counter accept comment "v6guard-allow-tailscale"${wg_rules}
 		iifname "eth0" meta nfproto ipv6 counter drop comment "v6guard-block-global-v6"
 	}
 
@@ -946,6 +982,7 @@ table inet n1guard {
 NFT
 
 [ -f /etc/oxidns/rules/httpdns-fw.nft ] && nft -f /etc/oxidns/rules/httpdns-fw.nft
+exit 0
 EOF
 
 chmod 755 files/etc/firewall.user
@@ -996,20 +1033,53 @@ fi
 if [ -f /etc/config/tailscale ] && uci -q get tailscale.settings >/dev/null 2>&1; then
 	uci -q set tailscale.settings.log_stdout='0'
 	uci -q set tailscale.settings.log_stderr='0'
+	uci -q set tailscale.settings.fw_mode='nftables'
+	uci -q set tailscale.settings.dns_mode='disabled'
+	uci -q set tailscale.settings.disable_fw_config='1'
 	uci -q commit tailscale
 fi
-# OpenList2 仅播放使用：限制并发与日志体积，避免 /tmp 内存盘与 2GB 内存承压
+# OpenList2 仅播放使用：延迟启动避开 OxiDNS 规则加载窗口，限制并发与日志体积，避免 /tmp 内存盘与 2GB 内存承压
 if [ -f /etc/config/openlist2 ] && uci -q get openlist2.@openlist2[0] >/dev/null 2>&1; then
+	uci -q set openlist2.@openlist2[0].delayed_start='15'
 	uci -q set openlist2.@openlist2[0].max_concurrency='64'
 	uci -q set openlist2.@openlist2[0].log_max_size='2'
 	uci -q set openlist2.@openlist2[0].log_max_backups='2'
 	uci -q set openlist2.@openlist2[0].log_max_age='7'
+	uci -q set openlist2.@openlist2[0].log_compress='0'
+	uci -q set openlist2.@openlist2[0].auto_memory_limit='4'
 	uci -q commit openlist2
+fi
+# 关闭 OxiDNS stdout/stderr 写入 syslog，避免冲刷 128KB 环形缓冲
+if [ -f /etc/config/oxidns ] && uci -q get oxidns.main >/dev/null 2>&1; then
+	uci -q set oxidns.main.log_syslog='0'
+	uci -q commit oxidns
+fi
+# 按需启用的辅助服务未显式开启时默认停用，避免默认常驻或空监听端口
+for s in nikki passwall2_server; do
+	if [ -x "/etc/init.d/$s" ] && [ "$(uci -q get "${s}.@global[0].enabled" 2>/dev/null || uci -q get "${s}.config.enabled" 2>/dev/null)" != "1" ]; then
+		/etc/init.d/"$s" disable >/dev/null 2>&1 || true
+	fi
+done
+for s in ttyd vlmcsd; do
+	if [ -x "/etc/init.d/$s" ] && [ "$(uci -q get "${s}.config.enabled" 2>/dev/null || uci -q get "${s}.@ttyd[0].enable" 2>/dev/null)" != "1" ]; then
+		/etc/init.d/"$s" disable >/dev/null 2>&1 || true
+	fi
+done
+# 未自定义 watchcat 时默认禁用，避免国内未配代理环境首刷误重启
+if [ -f /etc/config/watchcat ] && [ -x /etc/init.d/watchcat ] \
+	&& ! uci -q get watchcat.@watchcat[1] >/dev/null 2>&1 \
+	&& [ "$(uci -q get watchcat.@watchcat[0].mode)" = "ping_reboot" ] \
+	&& [ "$(uci -q get watchcat.@watchcat[0].pinghosts)" = "8.8.8.8" ]; then
+	/etc/init.d/watchcat disable >/dev/null 2>&1 || true
 fi
 exit 0
 EOF
 
 chmod 755 files/etc/uci-defaults/99-disable-unused-services
+
+cat > files/etc/modprobe.d/nf_conntrack.conf <<'EOF'
+options nf_conntrack hashsize=65536
+EOF
 
 cat > files/etc/modprobe.d/blacklist-brcmfmac.conf <<'EOF'
 blacklist brcmfmac
@@ -1177,6 +1247,7 @@ if [ -f /etc/dnsmasq.conf ]; then
 	grep -qxF 'local=/home.arpa/' /etc/dnsmasq.conf || printf 'local=/home.arpa/\n' >> /etc/dnsmasq.conf
 	grep -qxF 'local=/in-addr.arpa/' /etc/dnsmasq.conf || printf 'local=/in-addr.arpa/\n' >> /etc/dnsmasq.conf
 	grep -qxF 'local=/ip6.arpa/' /etc/dnsmasq.conf || printf 'local=/ip6.arpa/\n' >> /etc/dnsmasq.conf
+	grep -qxF 'log-facility=/dev/null' /etc/dnsmasq.conf || printf 'log-facility=/dev/null\n' >> /etc/dnsmasq.conf
 fi
 
 # 旁路由不提供 DHCP/RA 服务，避免与主路由抢租约或冲突 IPv6 RA
@@ -1272,6 +1343,11 @@ if grep -qxF './etc/nikki/' "$list"; then
 	done
 	mv "$tmp" "$list"
 fi
+if grep -qE '^\./(usr/share/bandix/|etc/config/bandix)$' "$list"; then
+	tmp="$(mktemp)"
+	grep -vxE '^\./(usr/share/bandix/|etc/config/bandix)$' "$list" > "$tmp"
+	mv "$tmp" "$list"
+fi
 exit 0
 EOF
 
@@ -1328,6 +1404,7 @@ cat > files/etc/uci-defaults/99-system-ntp <<'EOF'
 #!/bin/sh
 # 国内源，不用 DHCP 广播 NTP
 uci -q set system.ntp.use_dhcp='0'
+uci -q delete system.ntp.server
 for s in ntp.ntsc.ac.cn cn.ntp.org.cn ntp.aliyun.com ntp.tencent.com time.cloudflare.com; do
 	uci -q del_list system.ntp.server="$s"
 	uci -q add_list system.ntp.server="$s"
@@ -1337,6 +1414,22 @@ exit 0
 EOF
 
 chmod 755 files/etc/uci-defaults/99-system-ntp
+
+cat > files/etc/uci-defaults/99-system-logsize <<'EOF'
+#!/bin/sh
+if uci -q get system.@system[0] >/dev/null 2>&1; then
+	uci -q set system.@system[0].log_size='128'
+	uci -q set system.@system[0].conloglevel='1'
+	uci -q set system.@system[0].cronloglevel='7'
+	uci -q set system.@system[0].timezone='CST-8'
+	uci -q set system.@system[0].zonename='Asia/Shanghai'
+	uci -q set system.@system[0].clock_hourcycle='h23'
+	uci -q commit system
+fi
+exit 0
+EOF
+
+chmod 755 files/etc/uci-defaults/99-system-logsize
 
 cat > files/etc/uci-defaults/99-openssh-sshd-user <<'EOF'
 #!/bin/sh

@@ -21,6 +21,8 @@ config interface 'wan6'
 	option proto 'dhcpv6'
 	option reqaddress 'none'
 	option reqprefix 'no'
+	option norelease '1'
+	option peerdns '0'
 
 config device
 	option name 'eth0'
