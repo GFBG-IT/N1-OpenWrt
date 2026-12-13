@@ -32,5 +32,4 @@ config device
 
 config globals 'globals'
 	option packet_steering '2'
-	option steering_flows '256'
-	option ula_prefix 'fdb4:d3dc:ec5b::/48'
+	option steering_flows '4096'

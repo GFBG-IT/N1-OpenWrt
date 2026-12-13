@@ -107,7 +107,7 @@ update_pkg_version() {
     if [ -z "$tag" ]; then
         if [ "$critical" = 1 ]; then
             log "ERROR: 无法获取 ${name} 版本"
-            exit 1
+            return 1
         fi
         log "WARN: 无法获取 ${name} 版本，保留仓库自带版本"
         return 1
@@ -118,7 +118,7 @@ update_pkg_version() {
     if [ -z "$hash" ]; then
         if [ "$critical" = 1 ]; then
             log "ERROR: ${name} 源码下载失败"
-            exit 1
+            return 1
         fi
         log "WARN: ${name} 源码下载失败，保留仓库自带版本"
         return 1
@@ -919,6 +919,7 @@ if uci -q get firewall.@defaults[0] >/dev/null 2>&1; then
 fi
 if uci -q get firewall.@zone[0] >/dev/null 2>&1 && [ "$(uci -q get firewall.@zone[0].name)" = "lan" ]; then
 	uci -q set firewall.@zone[0].masq='1'
+	uci -q set firewall.@zone[0].mtu_fix='1'
 	if uci -q get network.wan6 >/dev/null 2>&1; then
 		uci -q del_list firewall.@zone[0].network='wan6'
 		uci -q add_list firewall.@zone[0].network='wan6'
@@ -950,6 +951,16 @@ for p in $(
 	fi
 done
 
+lan_v6_rules=""
+for pfx in $(
+	ip -6 route show dev eth0 2>/dev/null \
+		| awk '!/ via / && $1 ~ /^[23][0-9a-fA-F:]*\/([1-9][0-9]?|1[01][0-9]|12[0-8])$/ {print $1}' \
+		| sort -u
+); do
+	lan_v6_rules="${lan_v6_rules}
+		iifname \"eth0\" ip6 saddr ${pfx} counter accept comment \"v6guard-allow-lan-gua\""
+done
+
 nft -f - <<NFT
 table inet n1guard {
 	chain input_guard {
@@ -957,7 +968,7 @@ table inet n1guard {
 		iifname "eth0" meta l4proto { tcp, udp } th dport { 2001, 2003 } counter drop comment "psw2-block-lan-tproxy"
 		iifname "eth0" meta nfproto ipv6 ct state established,related counter accept comment "v6guard-allow-estab"
 		iifname "eth0" ip6 saddr fe80::/10 counter accept comment "v6guard-allow-linklocal"
-		iifname "eth0" ip6 saddr fc00::/7 counter accept comment "v6guard-allow-ula"
+		iifname "eth0" ip6 saddr fc00::/7 counter accept comment "v6guard-allow-ula"${lan_v6_rules}
 		iifname "eth0" meta nfproto ipv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert, packet-too-big } counter accept comment "v6guard-allow-icmpv6"
 		iifname "eth0" meta nfproto ipv6 udp dport 41641 counter accept comment "v6guard-allow-tailscale"${wg_rules}
 		iifname "eth0" meta nfproto ipv6 counter drop comment "v6guard-block-global-v6"
@@ -1060,11 +1071,14 @@ for s in nikki passwall2_server; do
 		/etc/init.d/"$s" disable >/dev/null 2>&1 || true
 	fi
 done
-for s in ttyd vlmcsd; do
-	if [ -x "/etc/init.d/$s" ] && [ "$(uci -q get "${s}.config.enabled" 2>/dev/null || uci -q get "${s}.@ttyd[0].enable" 2>/dev/null)" != "1" ]; then
-		/etc/init.d/"$s" disable >/dev/null 2>&1 || true
-	fi
-done
+if [ -x /etc/init.d/vlmcsd ] && [ "$(uci -q get vlmcsd.config.enabled 2>/dev/null)" != "1" ]; then
+	/etc/init.d/vlmcsd disable >/dev/null 2>&1 || true
+fi
+if [ -x /etc/init.d/ttyd ] && [ "$(uci -q get ttyd.@ttyd[0].enable 2>/dev/null)" != "1" ]; then
+	uci -q set ttyd.@ttyd[0].debug='0'
+	uci -q commit ttyd
+	/etc/init.d/ttyd disable >/dev/null 2>&1 || true
+fi
 # 未自定义 watchcat 时默认禁用，避免国内未配代理环境首刷误重启
 if [ -f /etc/config/watchcat ] && [ -x /etc/init.d/watchcat ] \
 	&& ! uci -q get watchcat.@watchcat[1] >/dev/null 2>&1 \
@@ -1196,6 +1210,24 @@ EOF
 
 chmod 755 files/etc/hotplug.d/iface/95-airconnect-v6
 
+cat > files/etc/hotplug.d/iface/96-n1guard-v6 <<'EOF'
+#!/bin/sh
+# 上游 IPv6 前缀变更时刷新 n1guard，保持同网段 /64 白名单与当前前缀一致
+[ "$INTERFACE" = "wan6" ] || exit 0
+[ "$ACTION" = "ifup" -o "$ACTION" = "ifupdate" ] || exit 0
+[ -x /etc/firewall.user ] || exit 0
+
+if command -v flock >/dev/null 2>&1; then
+	exec 9>/var/lock/n1guard-v6.lock
+	flock -n 9 || exit 0
+fi
+
+/etc/firewall.user >/dev/null 2>&1 || true
+exit 0
+EOF
+
+chmod 755 files/etc/hotplug.d/iface/96-n1guard-v6
+
 cat > files/etc/uci-defaults/99-firewall-include-cleanup <<'EOF'
 #!/bin/sh
 # /var、/tmp 运行期路径开机时不存在，保留
@@ -1317,6 +1349,12 @@ cat > files/etc/uci-defaults/99-distfeeds-video <<'EOF'
 list="/etc/apk/repositories.d/distfeeds.list"
 [ -f "$list" ] || exit 0
 
+case "$DISTRIB_RELEASE" in
+	*[!0-9.]*|""|*..* ) exit 0 ;;
+	*.*.*) ;;
+	*) exit 0 ;;
+esac
+
 new="https://mirrors.ustc.edu.cn/openwrt/releases/${DISTRIB_RELEASE}/packages/${DISTRIB_ARCH}/video/packages.adb"
 
 # 版本跟随固件
@@ -1346,6 +1384,11 @@ fi
 if grep -qE '^\./(usr/share/bandix/|etc/config/bandix)$' "$list"; then
 	tmp="$(mktemp)"
 	grep -vxE '^\./(usr/share/bandix/|etc/config/bandix)$' "$list" > "$tmp"
+	mv "$tmp" "$list"
+fi
+if grep -qE '^\./(etc/dropbear/|etc/config/dropbear)$' "$list"; then
+	tmp="$(mktemp)"
+	grep -vxE '^\./(etc/dropbear/|etc/config/dropbear)$' "$list" > "$tmp"
 	mv "$tmp" "$list"
 fi
 exit 0

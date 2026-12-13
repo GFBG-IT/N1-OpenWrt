@@ -139,6 +139,7 @@ jobs:
           etc/sysctl.d/99-zram.conf \
           etc/hotplug.d/net/01-maximize_nic_rx_tx_buffers \
           etc/hotplug.d/iface/95-airconnect-v6 \
+          etc/hotplug.d/iface/96-n1guard-v6 \
           etc/apk/keys/nikki.pem \
           etc/apk/keys/openwrt-passwall-build.pem \
           etc/uci-defaults/99-custom-feeds \
@@ -162,6 +163,7 @@ jobs:
           etc/uci-defaults/99-dnsmasq-tuning \
           etc/uci-defaults/99-zram-size \
           etc/uci-defaults/99-post-flash-fix \
+          etc/rc.d/S19-eth0-tuning \
           etc/rc.d/S96-disable-wifi \
           etc/rc.d/S96-rps-4cpu \
           etc/crontabs/root \
@@ -174,6 +176,7 @@ jobs:
           usr/bin/xray usr/bin/sing-box \
           usr/bin/tcping usr/bin/geoview \
           usr/bin/oxidns etc/config/oxidns etc/init.d/oxidns etc/oxidns/config.yaml \
+          usr/share/oxidns/webui/index.html \
           usr/bin/wg etc/modules.d/wireguard \
           usr/sbin/tailscale usr/sbin/tailscaled \
           etc/config/tailscale etc/init.d/tailscale \

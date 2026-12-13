@@ -1,0 +1,28 @@
+#!/bin/sh
+# 在 S20network 拉起网络及核心服务启动前调整 eth0 硬件参数，避免开机末期修改 Ring Buffer 触发 stmmac 二次断网
+
+command -v ethtool >/dev/null 2>&1 || exit 0
+[ -d /sys/class/net/eth0 ] || exit 0
+
+g_out="$(ethtool -g eth0 2>/dev/null || true)"
+if [ -n "$g_out" ]; then
+	rx_max="$(printf '%s\n' "$g_out" | awk '/Pre-set maximums:/{s=1;next} /Current hardware settings:/{s=0} s && /^RX:/{print $2; exit}')"
+	tx_max="$(printf '%s\n' "$g_out" | awk '/Pre-set maximums:/{s=1;next} /Current hardware settings:/{s=0} s && /^TX:/{print $2; exit}')"
+	rx_cur="$(printf '%s\n' "$g_out" | awk '/Current hardware settings:/{s=1;next} s && /^RX:/{print $2; exit}')"
+	tx_cur="$(printf '%s\n' "$g_out" | awk '/Current hardware settings:/{s=1;next} s && /^TX:/{print $2; exit}')"
+	if [ -n "$rx_max" ] && [ -n "$tx_max" ] && [ "$rx_max" -gt 0 ] 2>/dev/null && [ "$tx_max" -gt 0 ] 2>/dev/null; then
+		if [ "${rx_cur:-0}" -lt "$rx_max" ] 2>/dev/null || [ "${tx_cur:-0}" -lt "$tx_max" ] 2>/dev/null; then
+			if ethtool -G eth0 rx "$rx_max" tx "$tx_max" 2>/dev/null; then
+				logger -t eth0-tuning "eth0 ring buffer RX ${rx_cur:-?}->${rx_max}, TX ${tx_cur:-?}->${tx_max}"
+			fi
+		fi
+	fi
+fi
+
+# Tailscale/WireGuard UDP GRO 转发优化
+ethtool -K eth0 rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
+
+# 降低 eth0 RX 中断合并延迟，缓解高突发下 stmmac 硬件 RX FIFO 溢出
+ethtool -C eth0 rx-usecs 80 >/dev/null 2>&1 || true
+
+exit 0

@@ -15,7 +15,7 @@ for q in /sys/class/net/eth0/queues/rx-*/rps_cpus /sys/class/net/eth0/queues/tx-
 	fi
 done
 
-# 内建网卡 eth0 错过 hotplug net add 时机，在启动末期补齐 Ring Buffer 上限
+# Ring Buffer 已由 S19-eth0-tuning 前置完成，此处仅在未达上限时兜底（已达上限不会触发 reset）
 if command -v ethtool >/dev/null 2>&1 && [ -d /sys/class/net/eth0 ]; then
 	g_out="$(ethtool -g eth0 2>/dev/null || true)"
 	if [ -n "$g_out" ]; then
