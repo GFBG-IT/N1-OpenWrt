@@ -596,26 +596,7 @@ if command -v upx >/dev/null 2>&1; then
 fi
 
 install_pkg clone/amlogic/luci-app-amlogic feeds/luci/applications/luci-app-amlogic
-# 扩展默认升级保留清单，避免全新刷机后下一次升级丢失 OxiDNS/OpenList2 配置，并防止旧 firewall.user 覆盖新版规则
-amlogic_bak="feeds/luci/applications/luci-app-amlogic/root/usr/sbin/openwrt-backup"
-if [ -f "$amlogic_bak" ] && grep -q '^\./etc/amlogic_backup_list\.conf \\$' "$amlogic_bak"; then
-    if ! grep -q '^\./etc/oxidns/' "$amlogic_bak"; then
-        sed -i 's|^\(\./etc/amlogic_backup_list\.conf \\\)$|\1\n./etc/oxidns/ \\|' "$amlogic_bak"
-    fi
-    if ! grep -q '^\./etc/openlist2/' "$amlogic_bak"; then
-        sed -i 's|^\(\./etc/amlogic_backup_list\.conf \\\)$|\1\n./etc/openlist2/ \\|' "$amlogic_bak"
-    fi
-    sed -i '/^\.\/etc\/firewall\.user[[:space:]]*\\$/d' "$amlogic_bak"
-    if grep -q '^\./etc/oxidns/ \\$' "$amlogic_bak" \
-        && grep -q '^\./etc/openlist2/ \\$' "$amlogic_bak" \
-        && ! grep -q '^\./etc/firewall\.user' "$amlogic_bak"; then
-        log "openwrt-backup 默认清单已补齐 oxidns/openlist2 并移除 firewall.user"
-    else
-        log "WARN: openwrt-backup 默认清单调整未完全生效（上游漂移）"
-    fi
-else
-    log "WARN: 未找到 openwrt-backup 或锚点漂移，跳过默认清单补齐"
-fi
+# openwrt-backup 在 ophub 打包阶段会被覆盖，默认清单补丁改由 99-amlogic-backup-fix 运行时应用
 
 # argon 3.0 合一，禁引 argon-config（文件冲突）
 rm -rf feeds/luci/applications/luci-app-argon-config
@@ -1441,27 +1422,50 @@ chmod 755 files/etc/uci-defaults/99-distfeeds-video
 
 cat > files/etc/uci-defaults/99-amlogic-backup-fix <<'EOF'
 #!/bin/sh
-# 细化 nikki 路径并移除 firewall.user/dropbear/bandix，补齐 oxidns/openlist2，避免跨版本还原覆盖固件脚本
+# 细化 nikki 路径并移除 firewall.user/bin/dropbear/bandix，补齐 oxidns/openlist2，同时修补 openwrt-backup 默认清单
 list="/etc/amlogic_backup_list.conf"
-[ -f "$list" ] || exit 0
-
-tmp="$(mktemp)"
-grep -vxE '^\./(etc/nikki/|etc/firewall\.user|usr/share/bandix/|etc/config/bandix|etc/dropbear/|etc/config/dropbear)$' "$list" > "$tmp" || true
-if grep -qxF './etc/nikki/' "$list"; then
-	for p in ./etc/nikki/profiles/ ./etc/nikki/subscriptions/ ./etc/nikki/mixin.yaml ./etc/nikki/run/providers/ ./etc/nikki/run/cache.db; do
+if [ -f "$list" ]; then
+	tmp="$(mktemp)"
+	grep -vxE '^\./(etc/nikki/|etc/firewall\.user|etc/bin/|etc/bin/refresh-ll\.sh|usr/share/bandix/|etc/config/bandix|etc/dropbear/|etc/config/dropbear)$' "$list" > "$tmp" || true
+	if grep -qxF './etc/nikki/' "$list"; then
+		for p in ./etc/nikki/profiles/ ./etc/nikki/subscriptions/ ./etc/nikki/mixin.yaml ./etc/nikki/run/providers/ ./etc/nikki/run/cache.db; do
+			grep -qxF "$p" "$tmp" || printf '%s\n' "$p" >> "$tmp"
+		done
+	fi
+	for p in ./etc/oxidns/ ./etc/openlist2/; do
 		grep -qxF "$p" "$tmp" || printf '%s\n' "$p" >> "$tmp"
 	done
-fi
-for p in ./etc/oxidns/ ./etc/openlist2/; do
-	grep -qxF "$p" "$tmp" || printf '%s\n' "$p" >> "$tmp"
-done
 
-if cmp -s "$tmp" "$list"; then
-	rm -f "$tmp"
-else
-	mv -f "$tmp" "$list"
+	if cmp -s "$tmp" "$list"; then
+		rm -f "$tmp"
+	else
+		mv -f "$tmp" "$list"
+	fi
+	chmod 644 "$list"
 fi
-chmod 644 "$list"
+
+bak="/usr/sbin/openwrt-backup"
+if [ -f "$bak" ] && grep -q '^\./etc/amlogic_backup_list\.conf \\$' "$bak"; then
+	tmp="$(mktemp)"
+	has_ox=0; grep -q '^\./etc/oxidns/' "$bak" && has_ox=1
+	has_ol=0; grep -q '^\./etc/openlist2/' "$bak" && has_ol=1
+	awk -v ox="$has_ox" -v ol="$has_ol" '
+		/^\.\/etc\/firewall\.user[[:space:]]*\\$/ { next }
+		/^\.\/etc\/amlogic_backup_list\.conf \\$/ {
+			print
+			if (!ox) print "./etc/oxidns/ \\"
+			if (!ol) print "./etc/openlist2/ \\"
+			next
+		}
+		{ print }
+	' "$bak" > "$tmp"
+	if ! cmp -s "$tmp" "$bak"; then
+		mv -f "$tmp" "$bak"
+		chmod 755 "$bak"
+	else
+		rm -f "$tmp"
+	fi
+fi
 exit 0
 EOF
 
