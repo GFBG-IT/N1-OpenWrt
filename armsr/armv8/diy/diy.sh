@@ -1137,10 +1137,14 @@ fi
 if [ -x /etc/init.d/vlmcsd ] && [ "$(uci -q get vlmcsd.config.enabled 2>/dev/null)" != "1" ]; then
 	/etc/init.d/vlmcsd disable >/dev/null 2>&1 || true
 fi
-if [ -x /etc/init.d/ttyd ] && [ "$(uci -q get ttyd.@ttyd[0].enable 2>/dev/null)" != "1" ]; then
-	uci -q set ttyd.@ttyd[0].debug='0'
-	uci -q commit ttyd
-	/etc/init.d/ttyd disable >/dev/null 2>&1 || true
+if [ -x /etc/init.d/ttyd ] && uci -q get ttyd.@ttyd[0] >/dev/null 2>&1; then
+	if [ "$(uci -q get ttyd.@ttyd[0].debug 2>/dev/null)" != "0" ]; then
+		uci -q set ttyd.@ttyd[0].debug='0'
+		uci -q commit ttyd
+	fi
+	if [ "$(uci -q get ttyd.@ttyd[0].enable 2>/dev/null)" = "0" ]; then
+		/etc/init.d/ttyd disable >/dev/null 2>&1 || true
+	fi
 fi
 exit 0
 EOF
