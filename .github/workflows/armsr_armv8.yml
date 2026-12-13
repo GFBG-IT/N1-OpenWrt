@@ -169,6 +169,7 @@ jobs:
           etc/crontabs/root \
           etc/config/amlogic \
           etc/config/network \
+          etc/config/watchcat \
           etc/ssh/sshd_config \
           etc/ssh/ssh_config \
           etc/uci-defaults/99-mitigations-off \

@@ -1,0 +1,8 @@
+config watchcat
+	option period '30m'
+	option mode 'ping_reboot'
+	option pinghosts 'www.baidu.com dns.pub www.alidns.com'
+	option pingperiod '5m'
+	option pingsize 'small'
+	option addressfamily 'ipv4'
+	option forcedelay '60'

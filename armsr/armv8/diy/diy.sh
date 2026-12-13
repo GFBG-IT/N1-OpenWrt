@@ -1079,13 +1079,6 @@ if [ -x /etc/init.d/ttyd ] && [ "$(uci -q get ttyd.@ttyd[0].enable 2>/dev/null)"
 	uci -q commit ttyd
 	/etc/init.d/ttyd disable >/dev/null 2>&1 || true
 fi
-# 未自定义 watchcat 时默认禁用，避免国内未配代理环境首刷误重启
-if [ -f /etc/config/watchcat ] && [ -x /etc/init.d/watchcat ] \
-	&& ! uci -q get watchcat.@watchcat[1] >/dev/null 2>&1 \
-	&& [ "$(uci -q get watchcat.@watchcat[0].mode)" = "ping_reboot" ] \
-	&& [ "$(uci -q get watchcat.@watchcat[0].pinghosts)" = "8.8.8.8" ]; then
-	/etc/init.d/watchcat disable >/dev/null 2>&1 || true
-fi
 exit 0
 EOF
 
