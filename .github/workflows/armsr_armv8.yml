@@ -177,6 +177,7 @@ jobs:
           etc/rc.d/S19-eth0-tuning \
           etc/rc.d/S96-disable-wifi \
           etc/rc.d/S96-rps-4cpu \
+          etc/rc.d/S98-passwall2-patch \
           etc/crontabs/root \
           etc/config/amlogic \
           etc/config/network \

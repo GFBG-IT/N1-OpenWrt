@@ -1436,7 +1436,7 @@ if [ -f "$list" ]; then
 			grep -qxF "$p" "$tmp" || printf '%s\n' "$p" >> "$tmp"
 		done
 	fi
-	for p in ./etc/oxidns/ ./etc/openlist2/; do
+	for p in ./etc/oxidns/ ./etc/openlist2/ ./etc/config/watchcat; do
 		grep -qxF "$p" "$tmp" || printf '%s\n' "$p" >> "$tmp"
 	done
 
@@ -1646,6 +1646,73 @@ if [ -n "$oxidns_init" ] && [ -f "$oxidns_init" ]; then
     fi
 else
     log "WARN: 未找到 oxidns init 脚本，跳过 nofile 调整"
+fi
+
+p2_xray_lua="$(find package/passwall2 -name util_xray.lua 2>/dev/null | head -n1 || true)"
+if [ -n "$p2_xray_lua" ] && [ -f "$p2_xray_lua" ]; then
+    python3 - "$p2_xray_lua" <<'PYEOF'
+import sys
+path = sys.argv[1]
+with open(path, 'r', encoding='utf-8') as f:
+    s = f.read()
+
+old1 = '\t\t\tsniffing = {\n\t\t\t\tenabled = xray_settings.sniffing_override_dest == "1" or node.protocol == "_shunt"\n\t\t\t}'
+new1 = '\t\t\tsniffing = {\n\t\t\t\tenabled = (node ~= nil and node.protocol == "_shunt")\n\t\t\t}'
+if old1 in s:
+    s = s.replace(old1, new1, 1)
+
+old2 = '\t\t\tif #domain > 0 then\n\t\t\t\ttable.insert(dns.servers, 1, {\n\t\t\t\t\ttag = "dns-in-vpslist",\n\t\t\t\t\taddress = "localhost",'
+new2 = '\t\t\tif #domain > 0 then\n\t\t\t\tlocal _dm_port = tonumber(sys.exec("uci -q get dhcp.@dnsmasq[0].port")) or 53\n\t\t\t\tlocal _vps_dns = {\n\t\t\t\t\ttag = "dns-in-vpslist",\n\t\t\t\t\taddress = (_dm_port ~= 53 and _dm_port > 0) and "udp+local://127.0.0.1" or "localhost",\n\t\t\t\t\tport = (_dm_port ~= 53 and _dm_port > 0) and _dm_port or nil,'
+old2_end = '\t\t\t\t\tserveStale = true,\n\t\t\t\t})'
+new2_end = '\t\t\t\t\tserveStale = true,\n\t\t\t\t}\n\t\t\t\ttable.insert(dns.servers, 1, _vps_dns)'
+if old2 in s and old2_end in s:
+    s = s.replace(old2, new2, 1).replace(old2_end, new2_end, 1)
+
+old3 = '\tif #dns.servers == 0 or not has_default_server == "0" then\n\t\ttable.insert(dns.servers, 1, {\n\t\t\ttag = "local",\n\t\t\taddress = "localhost"\n\t\t})\n\tend'
+new3 = '\tif #dns.servers == 0 or not has_default_server == "0" then\n\t\ttable.insert(dns.servers, 1, {\n\t\t\ttag = "local",\n\t\t\taddress = "localhost"\n\t\t})\n\t\tlocal _dm_port = tonumber(sys.exec("uci -q get dhcp.@dnsmasq[0].port")) or 53\n\t\tif node and node.address and node.address:match("[a-zA-Z]$") and _dm_port ~= 53 and _dm_port > 0 then\n\t\t\ttable.insert(dns.servers, 1, {\n\t\t\t\ttag = "dns-in-vpslist",\n\t\t\t\taddress = "udp+local://127.0.0.1",\n\t\t\t\tport = _dm_port,\n\t\t\t\tdomains = { "full:" .. node.address:lower() },\n\t\t\t\tfinalQuery = true,\n\t\t\t\tdisableCache = false,\n\t\t\t\tserveStale = true,\n\t\t\t})\n\t\tend\n\tend'
+if old3 in s:
+    s = s.replace(old3, new3, 1)
+
+with open(path, 'w', encoding='utf-8') as f:
+    f.write(s)
+PYEOF
+    if grep -q 'enabled = (node ~= nil and node.protocol == "_shunt")' "$p2_xray_lua" && grep -q 'udp+local://127.0.0.1' "$p2_xray_lua"; then
+        log "passwall2 util_xray.lua 补丁已应用（关闭二跳重复嗅探 + dns-in-vpslist 走 dnsmasq 端口）"
+    else
+        log "WARN: passwall2 util_xray.lua 补丁未完全命中（上游漂移）"
+    fi
+else
+    log "WARN: 未找到 passwall2 util_xray.lua，跳过补丁"
+fi
+
+ts_init="$(find feeds/packages/net/tailscale -name tailscale.init 2>/dev/null | head -n1 || true)"
+if [ -n "$ts_init" ] && [ -f "$ts_init" ]; then
+    python3 - "$ts_init" <<'PYEOF'
+import sys
+path = sys.argv[1]
+with open(path, 'r', encoding='utf-8') as f:
+    s = f.read()
+
+old_start = '  service_running || /usr/sbin/tailscaled --cleanup'
+new_start = '  service_running || TS_DEBUG_FIREWALL_MODE="$fw_mode" /usr/sbin/tailscaled --cleanup'
+if old_start in s:
+    s = s.replace(old_start, new_start, 1)
+
+old_stop = '\n  /usr/sbin/tailscaled --cleanup\n'
+new_stop = '\n  local fw_mode\n  config_load tailscale\n  config_get fw_mode "settings" fw_mode nftables\n  TS_DEBUG_FIREWALL_MODE="$fw_mode" /usr/sbin/tailscaled --cleanup\n'
+if old_stop in s:
+    s = s.replace(old_stop, new_stop, 1)
+
+with open(path, 'w', encoding='utf-8') as f:
+    f.write(s)
+PYEOF
+    if grep -q 'TS_DEBUG_FIREWALL_MODE="\$fw_mode" /usr/sbin/tailscaled --cleanup' "$ts_init"; then
+        log "tailscale.init 补丁已应用（--cleanup 继承 fw_mode 避免生成空 iptables-nft 表）"
+    else
+        log "WARN: tailscale.init 补丁未命中（上游漂移）"
+    fi
+else
+    log "WARN: 未找到 tailscale.init，跳过补丁"
 fi
 log "补丁应用完成"
 

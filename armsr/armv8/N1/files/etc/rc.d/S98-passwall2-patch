@@ -1,0 +1,75 @@
+#!/bin/sh
+# 开机自愈：若 passwall2 或 tailscale 升级覆盖了本地补丁，在服务拉起前自动重新应用
+LUA_FILE="/usr/lib/lua/luci/passwall2/util_xray.lua"
+if [ -f "$LUA_FILE" ]; then
+	if ! grep -q 'enabled = (node ~= nil and node.protocol == "_shunt")' "$LUA_FILE" \
+		|| ! grep -q 'udp+local://127.0.0.1' "$LUA_FILE"; then
+		cp -f "$LUA_FILE" /tmp/util_xray.lua.bak
+		if command -v lua >/dev/null 2>&1 && lua -e '
+local f = assert(io.open("/usr/lib/lua/luci/passwall2/util_xray.lua", "r"))
+local s = f:read("*a")
+f:close()
+
+local old1 = "\t\t\tsniffing = {\n\t\t\t\tenabled = xray_settings.sniffing_override_dest == \"1\" or node.protocol == \"_shunt\"\n\t\t\t}"
+local new1 = "\t\t\tsniffing = {\n\t\t\t\tenabled = (node ~= nil and node.protocol == \"_shunt\")\n\t\t\t}"
+if s:find(old1, 1, true) then
+	s = s:gsub(old1:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"), new1, 1)
+end
+
+local old2 = "\t\t\tif #domain > 0 then\n\t\t\t\ttable.insert(dns.servers, 1, {\n\t\t\t\t\ttag = \"dns-in-vpslist\",\n\t\t\t\t\taddress = \"localhost\","
+local new2 = "\t\t\tif #domain > 0 then\n\t\t\t\tlocal _dm_port = tonumber(sys.exec(\"uci -q get dhcp.@dnsmasq[0].port\")) or 53\n\t\t\t\tlocal _vps_dns = {\n\t\t\t\t\ttag = \"dns-in-vpslist\",\n\t\t\t\t\taddress = (_dm_port ~= 53 and _dm_port > 0) and \"udp+local://127.0.0.1\" or \"localhost\",\n\t\t\t\t\tport = (_dm_port ~= 53 and _dm_port > 0) and _dm_port or nil,"
+local old2_end = "\t\t\t\t\tserveStale = true,\n\t\t\t\t})"
+local new2_end = "\t\t\t\t\tserveStale = true,\n\t\t\t\t}\n\t\t\t\ttable.insert(dns.servers, 1, _vps_dns)"
+if s:find(old2, 1, true) and s:find(old2_end, 1, true) then
+	s = s:gsub(old2:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"), new2, 1)
+	s = s:gsub(old2_end:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"), new2_end, 1)
+end
+
+local old3 = "\tif #dns.servers == 0 or not has_default_server == \"0\" then\n\t\ttable.insert(dns.servers, 1, {\n\t\t\ttag = \"local\",\n\t\t\taddress = \"localhost\"\n\t\t})\n\tend"
+local new3 = "\tif #dns.servers == 0 or not has_default_server == \"0\" then\n\t\ttable.insert(dns.servers, 1, {\n\t\t\ttag = \"local\",\n\t\t\taddress = \"localhost\"\n\t\t})\n\t\tlocal _dm_port = tonumber(sys.exec(\"uci -q get dhcp.@dnsmasq[0].port\")) or 53\n\t\tif node and node.address and node.address:match(\"[a-zA-Z]$\") and _dm_port ~= 53 and _dm_port > 0 then\n\t\t\ttable.insert(dns.servers, 1, {\n\t\t\t\ttag = \"dns-in-vpslist\",\n\t\t\t\taddress = \"udp+local://127.0.0.1\",\n\t\t\t\tport = _dm_port,\n\t\t\t\tdomains = { \"full:\" .. node.address:lower() },\n\t\t\t\tfinalQuery = true,\n\t\t\t\tdisableCache = false,\n\t\t\t\tserveStale = true,\n\t\t\t})\n\t\tend\n\tend"
+if s:find(old3, 1, true) then
+	s = s:gsub(old3:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"), new3, 1)
+end
+
+local out = assert(io.open("/usr/lib/lua/luci/passwall2/util_xray.lua", "w"))
+out:write(s)
+out:close()
+' 2>/dev/null && lua -e 'assert(loadfile("/usr/lib/lua/luci/passwall2/util_xray.lua"))' 2>/dev/null; then
+			rm -f /tmp/util_xray.lua.bak
+			logger -t passwall2-patch "Re-applied util_xray.lua patch"
+		else
+			mv -f /tmp/util_xray.lua.bak "$LUA_FILE"
+			logger -t passwall2-patch "WARN: Failed to re-apply util_xray.lua patch, restored backup"
+		fi
+	fi
+fi
+
+TS_INIT="/etc/init.d/tailscale"
+if [ -f "$TS_INIT" ] && ! grep -q 'TS_DEBUG_FIREWALL_MODE="\$fw_mode" /usr/sbin/tailscaled --cleanup' "$TS_INIT"; then
+	cp -f "$TS_INIT" /tmp/tailscale.init.bak
+	awk '
+		/service_running \|\| \/usr\/sbin\/tailscaled --cleanup/ {
+			print "  service_running || TS_DEBUG_FIREWALL_MODE=\"$fw_mode\" /usr/sbin/tailscaled --cleanup"
+			next
+		}
+		/^  \/usr\/sbin\/tailscaled --cleanup$/ {
+			print "  local fw_mode"
+			print "  config_load tailscale"
+			print "  config_get fw_mode \"settings\" fw_mode nftables"
+			print "  TS_DEBUG_FIREWALL_MODE=\"$fw_mode\" /usr/sbin/tailscaled --cleanup"
+			next
+		}
+		{ print }
+	' /tmp/tailscale.init.bak > /tmp/tailscale.init.new
+	if sh -n /tmp/tailscale.init.new 2>/dev/null; then
+		mv -f /tmp/tailscale.init.new "$TS_INIT"
+		chmod 755 "$TS_INIT"
+		rm -f /tmp/tailscale.init.bak
+		logger -t passwall2-patch "Re-applied tailscale.init cleanup patch"
+	else
+		rm -f /tmp/tailscale.init.new /tmp/tailscale.init.bak
+		logger -t passwall2-patch "WARN: Failed to re-apply tailscale.init patch"
+	fi
+fi
+
+exit 0

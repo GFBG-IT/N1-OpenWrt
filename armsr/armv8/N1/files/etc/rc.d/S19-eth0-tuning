@@ -23,6 +23,6 @@ fi
 ethtool -K eth0 rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
 
 # 降低 eth0 RX 中断合并延迟，缓解高突发下 stmmac 硬件 RX FIFO 溢出
-ethtool -C eth0 rx-usecs 80 >/dev/null 2>&1 || true
+ethtool -C eth0 rx-usecs 25 >/dev/null 2>&1 || true
 
 exit 0
