@@ -22,7 +22,7 @@ fi
 # Tailscale/WireGuard UDP GRO 转发优化
 ethtool -K eth0 rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
 
-# 降低 eth0 RX 中断合并延迟，缓解高突发下 stmmac 硬件 RX FIFO 溢出
-ethtool -C eth0 rx-usecs 25 >/dev/null 2>&1 || true
+# 平衡 eth0 RX 中断合并延迟与硬中断开销（RX Ring 1024 槽，避免过小引发百万级无效中断）
+ethtool -C eth0 rx-usecs 80 >/dev/null 2>&1 || true
 
 exit 0

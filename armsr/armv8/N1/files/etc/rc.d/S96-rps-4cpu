@@ -1,14 +1,14 @@
 #!/bin/sh
-# 覆盖 flippy S95done（ophub 打包注入）的 RPS/XPS 设置：
-# S95done 把 eth0 的 RPS/XPS 设为 0x3（收发软中断仅摊到 CPU0/1），
-# 本脚本在其后执行，改为 0xf 由 4 核分摊，降低收发包积压与 RX FIFO 溢出。
+# 覆盖 flippy S95done（balethirq.pl 误扣未用 USB 核把 eth0 RPS/XPS 设为 0x3）：
+# eth0 IRQ 31 独占绑在 CPU3，本脚本将 RPS/XPS 设为 0x7（CPU0-2 专职协议栈软中断），
+# 避免 RPS 抢占 CPU3 的硬中断与 stmmac NAPI 抽包。
 
 apply_rps() {
 	for q in /sys/class/net/eth0/queues/rx-*/rps_cpus /sys/class/net/eth0/queues/tx-*/xps_cpus; do
 		[ -w "$q" ] || continue
 
 		cur=$(cat "$q")
-		echo f > "$q" 2>/dev/null
+		echo 7 > "$q" 2>/dev/null
 		new=$(cat "$q")
 
 		if [ "$new" != "$cur" ]; then
@@ -42,12 +42,12 @@ if command -v ethtool >/dev/null 2>&1 && [ -d /sys/class/net/eth0 ]; then
 	ethtool -K eth0 rx-udp-gro-forwarding on rx-gro-list off >/dev/null 2>&1 || true
 fi
 
-# 降低 eth0 RX 中断合并延迟，缓解高突发下 stmmac 硬件 RX FIFO 溢出
+# 平衡 eth0 RX 中断合并延迟与硬中断开销（与 S19-eth0-tuning 一致）
 if command -v ethtool >/dev/null 2>&1 && [ -d /sys/class/net/eth0 ]; then
-	ethtool -C eth0 rx-usecs 25 >/dev/null 2>&1 || true
+	ethtool -C eth0 rx-usecs 80 >/dev/null 2>&1 || true
 fi
 
-# 兜底防止 /etc/rc.local 异步拉起的 balethirq.pl 在 S96 之后把掩码改回 7
+# 兜底防止 /etc/rc.local 异步拉起的 balethirq.pl 在 S96 之后把掩码改回 3
 (sleep 8; apply_rps) >/dev/null 2>&1 &
 
 exit 0
