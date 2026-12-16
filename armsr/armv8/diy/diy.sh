@@ -1138,10 +1138,16 @@ if [ -x /etc/init.d/vlmcsd ] && [ "$(uci -q get vlmcsd.config.enabled 2>/dev/nul
 	/etc/init.d/vlmcsd disable >/dev/null 2>&1 || true
 fi
 if [ -x /etc/init.d/ttyd ] && uci -q get ttyd.@ttyd[0] >/dev/null 2>&1; then
-	if [ "$(uci -q get ttyd.@ttyd[0].debug 2>/dev/null)" != "0" ]; then
-		uci -q set ttyd.@ttyd[0].debug='0'
-		uci -q commit ttyd
+	ttyd_changed=0
+	if [ "$(uci -q get ttyd.@ttyd[0].debug 2>/dev/null)" != "1" ]; then
+		uci -q set ttyd.@ttyd[0].debug='1'
+		ttyd_changed=1
 	fi
+	if [ -z "$(uci -q get ttyd.@ttyd[0].command 2>/dev/null)" ]; then
+		uci -q set ttyd.@ttyd[0].command='/bin/login'
+		ttyd_changed=1
+	fi
+	[ "$ttyd_changed" = "1" ] && uci -q commit ttyd
 	if [ "$(uci -q get ttyd.@ttyd[0].enable 2>/dev/null)" = "0" ]; then
 		/etc/init.d/ttyd disable >/dev/null 2>&1 || true
 	fi
@@ -1474,6 +1480,26 @@ exit 0
 EOF
 
 chmod 755 files/etc/uci-defaults/99-amlogic-backup-fix
+
+cat > files/etc/uci-defaults/99-fstab-rom-fix <<'EOF'
+#!/bin/sh
+# ophub 刷机脚本会把 /rom 设为 enabled='1' 指向根分区，导致开机 block 报错
+[ -f /etc/config/fstab ] || exit 0
+i=0
+changed=0
+while uci -q get "fstab.@mount[$i]" >/dev/null 2>&1; do
+	if [ "$(uci -q get "fstab.@mount[$i].target" 2>/dev/null)" = "/rom" ] \
+		&& [ "$(uci -q get "fstab.@mount[$i].enabled" 2>/dev/null)" = "1" ]; then
+		uci -q set "fstab.@mount[$i].enabled=0"
+		changed=1
+	fi
+	i=$((i + 1))
+done
+[ "$changed" = "1" ] && uci -q commit fstab
+exit 0
+EOF
+
+chmod 755 files/etc/uci-defaults/99-fstab-rom-fix
 
 cat > files/etc/uci-defaults/99-mitigations-off <<'EOF'
 #!/bin/sh
