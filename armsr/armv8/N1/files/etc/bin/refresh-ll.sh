@@ -24,6 +24,7 @@ trap cleanup EXIT
 
 DEV=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
 DEV=${DEV:-eth0}
+SELF_MAC=$(tr 'A-F' 'a-f' < "/sys/class/net/$DEV/address" 2>/dev/null || true)
 
 # 采集当前 ND 表中的有效 fe80:: 记录：mac|fe80_ip|state（排除 FAILED）
 ip -6 neigh show dev "$DEV" 2>/dev/null \
@@ -49,6 +50,14 @@ for s in $(uci show dhcp 2>/dev/null | grep '=host$' | cut -d. -f2 | cut -d= -f1
 	nm=$(uci -q get "dhcp.$s.name")
 	macs=$(uci -q get "dhcp.$s.mac" | tr 'A-F' 'a-f')
 	[ -z "$nm" ] || [ -z "$macs" ] && continue
+	# 本机静态 fe80:: 不在 ND 邻居表中，跳过本机 MAC 避免误删
+	if [ -n "$SELF_MAC" ]; then
+		_is_self=0
+		for _m in $macs; do
+			[ "$_m" = "$SELF_MAC" ] && { _is_self=1; break; }
+		done
+		[ "$_is_self" = "1" ] && continue
+	fi
 	nm_l=$(printf '%s' "$nm" | tr 'A-F' 'a-f')
 
 	candlines=$(awk -F'|' -v ms="$macs" '

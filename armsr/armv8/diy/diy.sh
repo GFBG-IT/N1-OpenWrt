@@ -879,7 +879,7 @@ log "LuCI 菜单分类调整完成"
 # 6/9 写入运行时优化文件
 # ---------------------------------------------------------------------------
 log "写入运行时优化文件"
-mkdir -p files/etc/sysctl.d files/etc/modprobe.d files/etc/uci-defaults files/etc/hotplug.d/net files/etc/hotplug.d/iface files/etc/rc.d files/etc/apk/keys
+mkdir -p files/etc/sysctl.d files/etc/modprobe.d files/etc/uci-defaults files/etc/hotplug.d/net files/etc/hotplug.d/iface files/etc/rc.d files/etc/apk/keys files/usr/libexec/platform
 
 # nikki / passwall apk 源公钥
 curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-all-errors "https://nikkinikki.pages.dev/public-key.pem" \
@@ -1290,6 +1290,37 @@ exit 0
 EOF
 
 chmod 755 files/etc/hotplug.d/iface/96-n1guard-v6
+
+cat > files/usr/libexec/platform/packet-steering.sh <<'EOF'
+#!/bin/sh
+# 包装默认 packet-steering.uc：保留 steering_flows 与其他网卡配置，强制 eth0 RPS/XPS=0x7（避免抢占 CPU3 硬中断）
+steering_flows="$(uci -q get network.@globals[0].steering_flows)"
+opts=""
+[ "${steering_flows:-0}" -gt 0 ] 2>/dev/null && opts="-l $steering_flows"
+
+prev_rps=""
+[ -r /sys/class/net/eth0/queues/rx-0/rps_cpus ] && prev_rps="$(cat /sys/class/net/eth0/queues/rx-0/rps_cpus 2>/dev/null)"
+
+if [ -x /usr/libexec/network/packet-steering.uc ]; then
+	/usr/libexec/network/packet-steering.uc $opts "$@"
+fi
+
+if [ "${1:-}" != "0" ]; then
+	for q in /sys/class/net/eth0/queues/rx-*/rps_cpus /sys/class/net/eth0/queues/tx-*/xps_cpus; do
+		[ -w "$q" ] || continue
+		echo 7 > "$q" 2>/dev/null || true
+	done
+	if [ -r /sys/class/net/eth0/queues/rx-0/rps_cpus ]; then
+		new_rps="$(cat /sys/class/net/eth0/queues/rx-0/rps_cpus 2>/dev/null)"
+		if [ -n "$prev_rps" ] && [ "$new_rps" != "$prev_rps" ]; then
+			logger -t rps-4cpu "packet-steering: eth0 rx-0 rps_cpus ${prev_rps} -> ${new_rps}"
+		fi
+	fi
+fi
+exit 0
+EOF
+
+chmod 755 files/usr/libexec/platform/packet-steering.sh
 
 cat > files/etc/uci-defaults/99-firewall-include-cleanup <<'EOF'
 #!/bin/sh
