@@ -1015,10 +1015,48 @@ for pfx in $(
 		iifname \"eth0\" ip6 saddr ${pfx} counter accept comment \"v6guard-allow-lan-gua\""
 done
 
+# 公共加密 DNS 白名单：仅放行 DoH3/DoT/DoQ 端口，其余公网仍由 doh-block/quicguard/dotguard 拒绝
+dns_exempt="223.5.5.5, 223.6.6.6, 1.12.12.12, 120.53.53.53"
+
 if ! nft -f - <<NFT; then
 add table inet n1guard
 delete table inet n1guard
 table inet n1guard {
+	# 常见公共 DoH 解析器专用 IP（仅 TCP 443）；只收专用段，共享 CDN 不收，白名单先行放行
+	set doh_v4 {
+		type ipv4_addr
+		flags interval
+		elements = {
+			# Cloudflare / Google
+			1.0.0.1-1.0.0.3, 1.1.1.1-1.1.1.3, 104.16.248.249, 104.16.249.249,
+			162.159.61.3-162.159.61.5, 172.64.41.3-172.64.41.5, 8.8.8.8, 8.8.4.4,
+			# Quad9 / OpenDNS / AdGuard / CleanBrowsing
+			9.9.9.0/24, 149.112.112.0/24, 146.112.41.0/24,
+			208.67.220.220, 208.67.222.222, 208.67.220.123, 208.67.222.123,
+			94.140.14.0/24, 94.140.15.0/24, 185.228.168.9, 185.228.168.10, 185.228.168.168,
+			# NextDNS / ControlD / Mullvad / Comodo
+			45.90.28.0, 45.90.30.0, 76.76.2.0/24, 194.242.2.2, 8.20.247.20, 8.26.56.26,
+			# AliDNS / DNSPod / 360
+			223.5.5.5, 223.6.6.6, 1.12.12.12, 120.53.53.53, 106.55.91.174,
+			101.198.192.33, 101.198.193.29
+		}
+	}
+	set doh_v6 {
+		type ipv6_addr
+		flags interval
+		elements = {
+			# Cloudflare / Google
+			2606:4700:4700::1111, 2606:4700:4700::1001, 2606:4700:4700::1112, 2606:4700:4700::1002,
+			2606:4700:4700::1113, 2606:4700:4700::1003, 2606:4700::6810:f8f9, 2606:4700::6810:f9f9,
+			2a06:98c1:52::3, 2a06:98c1:52::4, 2a06:98c1:52::5, 2803:f800:53::3, 2803:f800:53::4,
+			2803:f800:53::5, 2001:4860:4860::8888, 2001:4860:4860::8844,
+			# Quad9 / OpenDNS / AdGuard / NextDNS / ControlD / Mullvad / Comodo / AliDNS
+			2620:fe::/48, 2620:119:35::/48, 2620:119:53::/48, 2620:119:fc::/48, 2a10:50c0::/32,
+			2a07:a8c0::/32, 2a07:a8c1::/32, 2606:1a40::/48, 2a07:e340::2, 2a02:1788:8ff::/48,
+			2400:3200::1, 2400:3200:baba::1
+		}
+	}
+
 	chain input_guard {
 		type filter hook input priority filter - 1; policy accept;
 		iifname "eth0" meta l4proto { tcp, udp } th dport { 2001, 2003 } counter drop comment "psw2-block-lan-tproxy"
@@ -1032,6 +1070,10 @@ table inet n1guard {
 
 	chain prerouting_guard {
 		type filter hook prerouting priority mangle - 2; policy accept;
+		iifname "eth0" ip daddr { ${dns_exempt} } udp dport { 443, 8443, 853 } counter accept comment "dns-encrypted-allow-udp"
+		iifname "eth0" ip daddr { ${dns_exempt} } tcp dport 853 counter accept comment "dns-encrypted-allow-tcp"
+		iifname "eth0" fib daddr type != local ip daddr @doh_v4 tcp dport 443 counter reject with tcp reset comment "doh-block-tcp-v4"
+		iifname "eth0" fib daddr type != local ip6 daddr @doh_v6 tcp dport 443 counter reject with tcp reset comment "doh-block-tcp-v6"
 		iifname "eth0" fib daddr type != local ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16 } udp dport { 443, 8443 } counter reject comment "quicguard-reject-v4"
 		iifname "eth0" fib daddr type != local ip6 daddr != { fc00::/7, fe80::/10 } udp dport { 443, 8443 } counter reject comment "quicguard-reject-v6"
 		iifname "eth0" fib daddr type != local ip daddr != { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 853 counter reject with tcp reset comment "dotguard-tcp-v4"
@@ -1368,6 +1410,8 @@ fi
 # 写进 dnsmasq.conf 防止 passwall2 helper_dnsmasq.lua 重启时清除 UCI noresolv
 if [ -f /etc/dnsmasq.conf ]; then
 	grep -qxF 'no-resolv' /etc/dnsmasq.conf || printf '\nno-resolv\n' >> /etc/dnsmasq.conf
+	# passwall2 会向 dnsmasq conf-dir 注入 server=127.0.0.1#2002，local=/#/ 使其失效
+	grep -qxF 'local=/#/' /etc/dnsmasq.conf || printf 'local=/#/\n' >> /etc/dnsmasq.conf
 	grep -qxF 'local=/local/' /etc/dnsmasq.conf || printf 'local=/local/\n' >> /etc/dnsmasq.conf
 	grep -qxF 'local=/localdomain/' /etc/dnsmasq.conf || printf 'local=/localdomain/\n' >> /etc/dnsmasq.conf
 	grep -qxF 'local=/home.arpa/' /etc/dnsmasq.conf || printf 'local=/home.arpa/\n' >> /etc/dnsmasq.conf
@@ -1463,17 +1507,34 @@ chmod 755 files/etc/uci-defaults/99-distfeeds-video
 
 cat > files/etc/uci-defaults/99-amlogic-backup-fix <<'EOF'
 #!/bin/sh
-# 细化 nikki 路径并移除 firewall.user/bin/dropbear/bandix，补齐 oxidns/openlist2，同时修补 openwrt-backup 默认清单
+# 播种并归一化 amlogic 备份清单：折叠逐文件 config、细化 nikki、移除固件自带脚本、补齐状态目录，并修补 openwrt-backup 内嵌默认清单
+# ophub 在线升级只认清单文件，全新刷写后若缺失会回退到新镜像未打补丁的默认清单
 list="/etc/amlogic_backup_list.conf"
+bak="/usr/sbin/openwrt-backup"
+set -- ./etc/oxidns/ ./etc/openlist2/ ./etc/ksmbd/ ./etc/vlmcsd.ini \
+	./etc/nikki/profiles/ ./etc/nikki/subscriptions/ ./etc/nikki/mixin.yaml \
+	./etc/nikki/run/providers/ ./etc/nikki/run/cache.db
+
+if ! grep -q '^\./' "$list" 2>/dev/null; then
+	seed="$(sed -n "/BACKUP_LIST='/,/'\$/p" "$bak" 2>/dev/null | sed -e "s/BACKUP_LIST=//; s/'//g; s/\\\\//g; s/ //g" | grep '^\./')"
+	if printf '%s\n' "$seed" | grep -qxF './etc/config/'; then
+		printf '%s\n' "$seed" > "$list"
+	else
+		# 内嵌清单格式漂移时的兜底
+		printf '%s\n' ./etc/config/ ./etc/crontabs/ ./etc/rc.local ./etc/shadow ./etc/hosts \
+			./etc/dnsmasq.conf ./etc/dnsmasq.d/ ./etc/ssh/*key* ./etc/ssl/private/ \
+			./etc/sysupgrade.conf ./etc/tailscale/ ./etc/urandom.seed ./root/.ssh/ \
+			./etc/amlogic_backup_list.conf "$@" > "$list"
+	fi
+fi
+
 if [ -f "$list" ]; then
 	tmp="$(mktemp)"
-	grep -vxE '^\./(etc/nikki/|etc/firewall\.user|etc/bin/|etc/bin/refresh-ll\.sh|usr/share/bandix/|etc/config/bandix|etc/dropbear/|etc/config/dropbear)$' "$list" > "$tmp" || true
-	if grep -qxF './etc/nikki/' "$list"; then
-		for p in ./etc/nikki/profiles/ ./etc/nikki/subscriptions/ ./etc/nikki/mixin.yaml ./etc/nikki/run/providers/ ./etc/nikki/run/cache.db; do
-			grep -qxF "$p" "$tmp" || printf '%s\n' "$p" >> "$tmp"
-		done
-	fi
-	for p in ./etc/oxidns/ ./etc/openlist2/ ./etc/config/watchcat; do
+	# 逐文件枚举会漏掉后装组件的 config
+	sed -e 's/^[[:space:]]*//;s/[[:space:]]*$//' -e '/^$/d' -e '/^\.\/etc\/config\/[^/][^/]*$/d' "$list" \
+		| grep -vxE '^\./(etc/nikki/|etc/firewall\.user|etc/bin/|etc/bin/refresh-ll\.sh|usr/share/bandix/|etc/dropbear/)$' > "$tmp" || true
+	grep -qxF './etc/config/' "$tmp" || printf '%s\n' './etc/config/' >> "$tmp"
+	for p in "$@"; do
 		grep -qxF "$p" "$tmp" || printf '%s\n' "$p" >> "$tmp"
 	done
 
@@ -1485,21 +1546,22 @@ if [ -f "$list" ]; then
 	chmod 644 "$list"
 fi
 
-bak="/usr/sbin/openwrt-backup"
 if [ -f "$bak" ] && grep -q '^\./etc/amlogic_backup_list\.conf \\$' "$bak"; then
 	tmp="$(mktemp)"
-	has_ox=0; grep -q '^\./etc/oxidns/' "$bak" && has_ox=1
-	has_ol=0; grep -q '^\./etc/openlist2/' "$bak" && has_ol=1
-	awk -v ox="$has_ox" -v ol="$has_ol" '
+	awk -v add="$*" '
+		NR == FNR { sub(/[[:space:]]*\\$/, ""); seen[$0] = 1; next }
 		/^\.\/etc\/firewall\.user[[:space:]]*\\$/ { next }
 		/^\.\/etc\/amlogic_backup_list\.conf \\$/ {
 			print
-			if (!ox) print "./etc/oxidns/ \\"
-			if (!ol) print "./etc/openlist2/ \\"
+			if (!done) {
+				n = split(add, arr, " ")
+				for (i = 1; i <= n; i++) if (arr[i] != "" && !(arr[i] in seen)) print arr[i] " \\"
+				done = 1
+			}
 			next
 		}
 		{ print }
-	' "$bak" > "$tmp"
+	' "$bak" "$bak" > "$tmp"
 	if ! cmp -s "$tmp" "$bak"; then
 		mv -f "$tmp" "$bak"
 		chmod 755 "$bak"
@@ -1701,8 +1763,26 @@ if [ -n "$oxidns_init" ] && [ -f "$oxidns_init" ]; then
     else
         log "WARN: oxidns nofile 上限补丁未生效"
     fi
+    # SIGTERM 后须等进行中的规则 reload 收尾（AdRules 约 8s），procd 默认 5s 必被 SIGKILL
+    if ! grep -q 'procd_set_param term_timeout ' "$oxidns_init"; then
+        sed -i '/procd_set_param respawn/a \\tprocd_set_param term_timeout 15' "$oxidns_init"
+    fi
+    if grep -q 'procd_set_param term_timeout 15' "$oxidns_init"; then
+        log "oxidns term_timeout 已调整为 15s"
+    else
+        log "WARN: oxidns term_timeout 补丁未生效"
+    fi
+    # oxidns 1.7.1 不处理 SIGHUP：procd 信号 reload 会直接终止进程，改为完整 restart
+    if grep -q '^[[:space:]]*procd_send_signal oxidns[[:space:]]*$' "$oxidns_init"; then
+        sed -i 's/^[[:space:]]*procd_send_signal oxidns[[:space:]]*$/\trestart/' "$oxidns_init"
+    fi
+    if grep -A1 '^[[:space:]]*reload_service()' "$oxidns_init" | grep -q '^[[:space:]]*restart[[:space:]]*$'; then
+        log "oxidns reload 已改为 restart"
+    else
+        log "WARN: oxidns reload 补丁未生效"
+    fi
 else
-    log "WARN: 未找到 oxidns init 脚本，跳过 nofile 调整"
+    log "WARN: 未找到 oxidns init 脚本，跳过 nofile / term_timeout / reload 调整"
 fi
 
 p2_xray_lua="$(find package/passwall2 -name util_xray.lua 2>/dev/null | head -n1 || true)"
