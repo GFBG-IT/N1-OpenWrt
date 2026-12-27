@@ -401,6 +401,7 @@ clone_bg https://github.com/OneNAS-space/luci-app-vlmcsd clone/vlmcsdluci ""
 clone_bg https://github.com/sbwml/luci-app-airconnect clone/airconnect ""
 clone_bg https://github.com/sbwml/package_libs_ngtcp2 clone/ngtcp2 ""
 clone_bg https://github.com/sbwml/package_libs_nghttp3 clone/nghttp3 ""
+clone_bg https://github.com/MichaelJiangg/uulink-traffic-monitor clone/uulink ""
 wait_clones
 log "仓库克隆完成（${#CLONE_PIDS[@]} 个）"
 
@@ -624,7 +625,55 @@ install_pkg clone/airconnect/luci-app-airconnect package/luci-app-airconnect
 install_pkg clone/ngtcp2 feeds/packages/libs/ngtcp2
 install_pkg clone/nghttp3 feeds/packages/libs/nghttp3
 
-log "组件落盘完成（golang / passwall×2 / oxidns / openlist2 / ddnstox / nikki / autocore / amlogic / argon / vlmcsd / airconnect / ngtcp2+nghttp3）"
+# nlbwmon 皮肤（uulink-traffic-monitor）：display.js 与皮肤基线一致才覆盖，避免回退上游视图修复
+# 皮肤仓库的 www/ 对应 LuCI 源码树的 htdocs/
+nlbw_app=feeds/luci/applications/luci-app-nlbwmon
+uu_res=luci-static/resources/view
+nlbw_js="$nlbw_app/htdocs/$uu_res/nlbw/display.js"
+if [ -f "$nlbw_js" ] && [ -f "clone/uulink/upstream/www/$uu_res/nlbw/display.js" ]; then
+    if python3 - "$nlbw_js" "clone/uulink/upstream/www/$uu_res/nlbw/display.js" <<'PY'
+import re
+import sys
+
+
+def norm(path):
+    text = open(path, encoding="utf-8").read()
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"(^|[^:\x22\x27])//[^\n]*", r"\1", text, flags=re.M)
+    return re.sub(r"\s+", "", text)
+
+
+sys.exit(0 if norm(sys.argv[1]) == norm(sys.argv[2]) else 1)
+PY
+    then
+        install_pkg "clone/uulink/files/www/$uu_res/nlbw/display.js" "$nlbw_js"
+        if grep -q "'#325AB4'" "$nlbw_js"; then
+            log "nlbwmon 皮肤 display.js 已覆盖"
+        else
+            log "WARN: nlbwmon 皮肤 display.js 覆盖校验未命中"
+        fi
+    else
+        log "WARN: luci-app-nlbwmon display.js 与皮肤基线不一致（上游漂移），跳过 display.js 皮肤"
+    fi
+else
+    log "WARN: 未找到 luci-app-nlbwmon display.js，跳过皮肤"
+fi
+nlbw_css="$nlbw_app/htdocs/$uu_res/nlbw.css"
+if [ -f "$nlbw_css" ] && [ -f "clone/uulink/files/www/$uu_res/nlbw.css" ]; then
+    install_pkg "clone/uulink/files/www/$uu_res/nlbw.css" "$nlbw_css"
+    log "nlbwmon 皮肤 nlbw.css 已覆盖"
+else
+    log "WARN: 未找到 nlbw.css，跳过该项皮肤"
+fi
+nlbw_menu="$nlbw_app/root/usr/share/luci/menu.d/luci-app-nlbwmon.json"
+if [ -f "$nlbw_menu" ] && [ -f "clone/uulink/files/usr/share/luci/menu.d/luci-app-nlbwmon.json" ]; then
+    install_pkg "clone/uulink/files/usr/share/luci/menu.d/luci-app-nlbwmon.json" "$nlbw_menu"
+    log "nlbwmon 皮肤菜单文件已覆盖"
+else
+    log "WARN: 未找到 luci-app-nlbwmon menu.d，跳过菜单皮肤"
+fi
+
+log "组件落盘完成（golang / passwall×2 / oxidns / openlist2 / ddnstox / nikki / autocore / amlogic / argon / vlmcsd / airconnect / ngtcp2+nghttp3 / nlbwmon 皮肤）"
 
 # ---- 4.3 统一确定外部组件版本 ----------------------------------------------
 log "确定外部组件版本 ..."
@@ -871,6 +920,23 @@ if [ -f "$ts_menu" ]; then
     fi
 else
     log "WARN: 未找到 luci-app-tailscale-community menu.d，跳过菜单调整"
+fi
+
+# nlbwmon 上游默认在 services 目录，归位到 network
+nlbw_menu="feeds/luci/applications/luci-app-nlbwmon/root/usr/share/luci/menu.d/luci-app-nlbwmon.json"
+nlbw_config="feeds/luci/applications/luci-app-nlbwmon/htdocs/luci-static/resources/view/nlbw/config.js"
+if [ -f "$nlbw_menu" ]; then
+    sed -i 's|admin/services/nlbw|admin/network/nlbw|g' "$nlbw_menu"
+    # config.js 的下载备份链接硬编码菜单路径
+    [ -f "$nlbw_config" ] && sed -i 's|admin/services/nlbw|admin/network/nlbw|g' "$nlbw_config"
+    if grep -q 'admin/network/nlbw' "$nlbw_menu" && ! grep -q 'admin/services/nlbw' "$nlbw_menu" \
+        && { [ ! -f "$nlbw_config" ] || ! grep -q 'admin/services/nlbw' "$nlbw_config"; }; then
+        log "nlbwmon 菜单已移至 network 目录"
+    else
+        log "WARN: nlbwmon 菜单归位未生效，仍为 admin/services"
+    fi
+else
+    log "WARN: 未找到 luci-app-nlbwmon menu.d，跳过菜单调整"
 fi
 
 log "LuCI 菜单分类调整完成"
@@ -1511,9 +1577,10 @@ cat > files/etc/uci-defaults/99-amlogic-backup-fix <<'EOF'
 # ophub 在线升级只认清单文件，全新刷写后若缺失会回退到新镜像未打补丁的默认清单
 list="/etc/amlogic_backup_list.conf"
 bak="/usr/sbin/openwrt-backup"
+# nlbwmon 协议映射位于 /usr，不在 ./etc/config/ 内
 set -- ./etc/oxidns/ ./etc/openlist2/ ./etc/ksmbd/ ./etc/vlmcsd.ini \
 	./etc/nikki/profiles/ ./etc/nikki/subscriptions/ ./etc/nikki/mixin.yaml \
-	./etc/nikki/run/providers/ ./etc/nikki/run/cache.db
+	./etc/nikki/run/providers/ ./etc/nikki/run/cache.db ./usr/share/nlbwmon/protocols
 
 if ! grep -q '^\./' "$list" 2>/dev/null; then
 	seed="$(sed -n "/BACKUP_LIST='/,/'\$/p" "$bak" 2>/dev/null | sed -e "s/BACKUP_LIST=//; s/'//g; s/\\\\//g; s/ //g" | grep '^\./')"

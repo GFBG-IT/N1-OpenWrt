@@ -213,6 +213,10 @@ jobs:
           usr/sbin/smartctl \
           usr/bin/watchcat.sh \
           usr/bin/tmux \
+          usr/sbin/nlbwmon etc/config/nlbwmon etc/init.d/nlbwmon \
+          usr/share/nlbwmon/protocols \
+          usr/share/luci/menu.d/luci-app-nlbwmon.json \
+          www/luci-static/resources/view/nlbw/display.js www/luci-static/resources/view/nlbw.css \
           root/.bashrc root/.bash_profile \
           bin/bash; do
           grep -qE "(^|/)${f}$" "$members" || { echo "MISSING: ${f}"; missing=$((missing + 1)); }
@@ -238,6 +242,18 @@ jobs:
           echo "OK: oxidns UDP/TCP 监听 :53"
         else
           echo "WARN: oxidns :53 监听未生效（命中 ${ox_listen:-0}/2）"
+        fi
+        nlbw_menu="$(grep -E '(^|/)usr/share/luci/menu\.d/luci-app-nlbwmon\.json$' "$members" | head -n1)"
+        if [ -n "$nlbw_menu" ] && tar -xOzf "$rootfs" "$nlbw_menu" 2>/dev/null | grep -q '"admin/network/nlbw"'; then
+          echo "OK: nlbwmon 菜单已归位到 network（admin/network/nlbw）"
+        else
+          echo "WARN: nlbwmon 菜单未归位到 admin/network/nlbw"
+        fi
+        nlbw_js="$(grep -E '(^|/)www/luci-static/resources/view/nlbw/display\.js$' "$members" | head -n1)"
+        if [ -n "$nlbw_js" ] && tar -xOzf "$rootfs" "$nlbw_js" 2>/dev/null | grep -q "'#325AB4'"; then
+          echo "OK: nlbwmon 皮肤（uulink-traffic-monitor）已生效"
+        else
+          echo "WARN: nlbwmon 皮肤未生效（display.js 无皮肤调色板）"
         fi
         rm -f "$members"
         exit 0
